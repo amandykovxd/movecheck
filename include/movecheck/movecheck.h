@@ -6,6 +6,7 @@
  * Independent checkers, each with a caller-owned config and state struct:
  *
  *   mc_clock_*  speedhack / clock-drift detection (client time vs server time)
+ *   mc_rate_*   action cadence validation (fire rate, ability spam)
  *
  * Properties of every function in this header:
  *   - no heap allocation, no global mutable state, no I/O;
@@ -126,6 +127,46 @@ mc_verdict mc_clock_update(mc_clock_state *st, const mc_clock_config *cfg,
                            mc_result *out);
 /* Current score without feeding a packet. */
 double mc_clock_score(const mc_clock_state *st, const mc_clock_config *cfg);
+
+/* ------------------------------------------------------------------------ */
+/* Action rate limiting                                                     */
+/* ------------------------------------------------------------------------ */
+/*
+ * Generic Cell Rate Algorithm (virtual scheduling form). An action at time t
+ * conforms if t >= tat - tolerance, after which tat = max(t, tat) + min_interval.
+ * Nonconforming actions do not advance tat, add 1 to debt, and should be
+ * rejected by the game. Use one state per (player, weapon/action).
+ */
+
+typedef struct mc_rate_config {
+    double min_interval;    /* s between actions, e.g. 60.0 / rpm. Default 0.1 */
+    double tolerance;       /* s an action may come early. Default 0.02 */
+    double budget;          /* nonconforming actions before violation. Default 3 */
+    double budget_recovery; /* debt forgiven per second. Default 0.2 */
+    double suspect_score;   /* Default 0.5 */
+    double max_time;        /* Default 1e9 */
+} mc_rate_config;
+
+typedef struct mc_rate_state {
+    double tat;        /* theoretical arrival time of the next action */
+    double debt;
+    double last_time;  /* latest action time seen */
+    uint32_t initialized;
+    uint32_t reasons_seen;
+    uint64_t events;
+    uint64_t rejected;
+    uint64_t invalid;
+} mc_rate_state;
+
+/* Reject the action if any of these bits is set in mc_result.reasons. */
+#define MC_RATE_REJECT_MASK (MC_REASON_RATE | MC_REASON_STALE | MC_REASON_INVALID_INPUT)
+
+void mc_rate_config_default(mc_rate_config *cfg);
+int mc_rate_config_validate(const mc_rate_config *cfg);
+void mc_rate_init(mc_rate_state *st, const mc_rate_config *cfg);
+mc_verdict mc_rate_update(mc_rate_state *st, const mc_rate_config *cfg,
+                          double time, mc_result *out);
+double mc_rate_score(const mc_rate_state *st, const mc_rate_config *cfg);
 
 #ifdef __cplusplus
 }
