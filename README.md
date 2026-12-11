@@ -9,9 +9,8 @@ Client-side anticheat can be bypassed; an authoritative server should still
 sanity-check what clients *claim*. movecheck is a small, engine-agnostic
 library you call on the server once per received input.
 
-> Status: **early development.** The clock/speedhack checker and the action
-> rate checker are implemented and tested. Movement validation is next. The
-> API will change before 1.0.
+> Status: **early development.** Clock/speedhack, movement and action-rate
+> checkers are implemented and tested. The API will change before 1.0.
 
 ## Clock / speedhack checker (`mc_clock`)
 
@@ -60,6 +59,47 @@ if (r.verdict == MC_VERDICT_VIOLATION) { /* resync / flag / kick per your policy
 
 No heap allocation, no global state, no I/O; thread-compatible (one state
 per player).
+
+## Movement checker (`mc_move`)
+
+Validates the positions a client reports against per-state limits
+(walk/sprint/vehicle/..., up to 8 states) for horizontal speed, rise and
+fall speed, and optionally acceleration.
+
+- Speed overshoot goes into signed buckets,
+  `debt = max(0, debt + distance - max_speed * (1 + tol) * dt)`, so moving
+  below the limit pays back earlier overshoot and position noise cancels.
+  At 1.3x walking speed (6 u/s) the default budget of 2 units is exhausted
+  in 1.33 s.
+- A single step overshooting by more than `teleport_distance` is an
+  immediate VIOLATION (`MC_REASON_TELEPORT`). Mark server-initiated
+  relocations with `MC_SAMPLE_TELEPORT_OK`; after rejecting a move, call
+  `mc_move_set_position` with the authoritative position.
+- `dt` is the client's time step, capped at the server-observed interval
+  plus `max_time_skew`, so a forged timestamp can't buy distance. Sustained
+  clock speedhacks are `mc_clock`'s job — run both.
+- Optional engine hooks: `ground_distance` enables jump-height and hover
+  checks, `segment_blocked` enables a noclip check. Both are plain C function
+  pointers with a `void *user`.
+- `state_grace` applies the more permissive of the old and new state for a
+  short window after a state change; `extra_allowance` covers knockback and
+  moving platforms the server applied itself.
+
+```c
+mc_move_config mv;
+mc_move_config_default(&mv);              /* state 0: 6 u/s, Z-up */
+mv.state_count = 2;
+mv.states[1] = mv.states[0];
+mv.states[1].max_speed = 9.0;             /* sprint */
+mc_move_state st;
+mc_move_init(&st, &mv);
+
+mc_move_sample s = {0};
+s.client_time = client_time;  s.server_time = server_now;
+s.pos[0] = x;  s.pos[1] = y;  s.pos[2] = z;
+s.state = sprinting ? 1 : 0;              /* as the SERVER sees it */
+mc_move_update(&st, &mv, &s, &r);
+```
 
 ## Action rate checker (`mc_rate`)
 
