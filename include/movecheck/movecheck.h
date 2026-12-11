@@ -3,9 +3,11 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * Independent checkers, each with a caller-owned config and state struct:
+ * Three independent checkers, each with a caller-owned config and state struct:
  *
  *   mc_clock_*  speedhack / clock-drift detection (client time vs server time)
+ *   mc_move_*   movement validation (speed, acceleration, teleport, vertical,
+ *               optional engine collision hooks)
  *   mc_rate_*   action cadence validation (fire rate, ability spam)
  *
  * Properties of every function in this header:
@@ -127,6 +129,131 @@ mc_verdict mc_clock_update(mc_clock_state *st, const mc_clock_config *cfg,
                            mc_result *out);
 /* Current score without feeding a packet. */
 double mc_clock_score(const mc_clock_state *st, const mc_clock_config *cfg);
+
+/* ------------------------------------------------------------------------ */
+/* Movement validation                                                      */
+/* ------------------------------------------------------------------------ */
+/*
+ * Feed one call per position update, in arrival order. dt is the client
+ * time step, clamped to server_elapsed + max_time_skew. Speed checks use a
+ * Lindley-style bucket (the same idea as the clock checker):
+ *
+ *   speed_debt = max(0, speed_debt + |dxy| - max_speed*(1+tol)*dt - extra)
+ *
+ * so moving below the limit pays back earlier overshoot and per-sample
+ * position noise cancels instead of accumulating. Vertical speed works the
+ * same way. Acceleration, jump-height, hover and collision checks add
+ * non-negative excess to penalty_debt, which leaks at budget_recovery.
+ * score = (speed_debt + vertical_debt + penalty_debt) / budget, and a single
+ * sample whose speed/vertical overshoot exceeds teleport_distance is an
+ * immediate VIOLATION with MC_REASON_TELEPORT.
+ *
+ * Movement checks trust the client's time step only as far as
+ * max_time_skew allows; sustained clock speedhacks are the clock checker's
+ * job. Run both.
+ */
+
+#define MC_MAX_MOVE_STATES 8
+
+/* mc_move_limits.flags */
+#define MC_STATE_ALLOW_FLIGHT (1u << 0)  /* skip jump-height and hover checks */
+
+typedef struct mc_move_limits {
+    double max_speed;       /* horizontal speed limit, units/s */
+    double max_accel;       /* horizontal acceleration limit, units/s^2; <= 0 disables */
+    double max_rise_speed;  /* upward speed limit, units/s */
+    double max_fall_speed;  /* downward speed limit, units/s */
+    uint32_t flags;         /* MC_STATE_* */
+} mc_move_limits;
+
+/*
+ * Optional engine hooks. Either pointer may be NULL to disable that check.
+ * Hooks are called synchronously from mc_move_update and must not call back
+ * into the same mc_move_state.
+ */
+typedef struct mc_move_hooks {
+    /* Nonzero if the straight segment from -> to passes through blocking
+       geometry (noclip check). */
+    int (*segment_blocked)(void *user, const double from[3], const double to[3]);
+    /* Distance from pos down to walkable ground (>= 0), or a negative value
+       if there is no ground within the engine's query range. */
+    double (*ground_distance)(void *user, const double pos[3]);
+    void *user;
+} mc_move_hooks;
+
+typedef struct mc_move_config {
+    mc_move_limits states[MC_MAX_MOVE_STATES]; /* indexed by mc_move_sample.state */
+    uint32_t state_count;      /* number of valid entries in states[]. Default 1 */
+    uint32_t up_axis;          /* 0 = X, 1 = Y (Godot/Unity), 2 = Z (Unreal). Default 2 */
+    double speed_tolerance;    /* fractional slack on every speed/accel limit. Default 0.05 */
+    double position_tolerance; /* absolute slack of the single-sample checks
+                                  (acceleration, jump height), units. Default 0.1 */
+    double max_time_skew;      /* client dt is clamped to server dt + this, s. Default 0.5 */
+    double state_grace;        /* s after a state change during which the more
+                                  permissive of old/new limits applies. Default 0.25 */
+    double teleport_distance;  /* single-sample excess that is an instant
+                                  violation, units. Default 8.0 */
+    double budget;             /* excess-displacement budget, units. Default 2.0 */
+    double budget_recovery;    /* penalty debt forgiven per second, units/s. Default 0.5 */
+    double suspect_score;      /* Default 0.5 */
+    double max_jump_height;    /* ground hook: max rise above last ground, units. Default 2.0 */
+    double max_air_time;       /* ground hook: s airborne without descending
+                                  before HOVER is raised. Default 1.0 */
+    double hover_penalty;      /* ground hook: debt added per second of hovering. Default 2.0 */
+    double ground_epsilon;     /* ground hook: distance counted as grounded. Default 0.05 */
+    double max_coord;          /* |coordinate| above this is invalid. Default 1e7 */
+    double max_time;           /* |time| above this is invalid. Default 1e9 */
+    mc_move_hooks hooks;       /* Default: all NULL */
+} mc_move_config;
+
+/* mc_move_sample.flags */
+#define MC_SAMPLE_TELEPORT_OK (1u << 0)  /* server-initiated relocation (respawn,
+                                            portal): accept pos, skip checks */
+
+typedef struct mc_move_sample {
+    double client_time;     /* client simulation time of this position, s */
+    double server_time;     /* server monotonic receive time, s */
+    double pos[3];          /* position reported by the client */
+    uint32_t state;         /* index into config states[], as the server sees it */
+    uint32_t flags;         /* MC_SAMPLE_* */
+    double extra_allowance; /* displacement the server itself imparted since the
+                               last sample (knockback, moving platform), units */
+} mc_move_sample;
+
+typedef struct mc_move_state {
+    double last_client;
+    double last_server;
+    double last_pos[3];
+    double last_vel[2];      /* horizontal velocity estimate */
+    double speed_debt;       /* horizontal excess displacement owed, units */
+    double vertical_debt;    /* vertical excess displacement owed, units */
+    double penalty_debt;     /* accel/jump/hover/collision excess, units; leaks */
+    double ground_height;    /* up-coordinate when last grounded */
+    double air_time;         /* s airborne while not descending */
+    double rise_excess;      /* highest jump-height excess counted this airtime */
+    double state_change_time;
+    uint32_t cur_state;
+    uint32_t prev_state;
+    uint32_t has_vel;
+    uint32_t initialized;
+    uint32_t reasons_seen;
+    uint64_t samples;
+    uint64_t invalid;
+    uint64_t stale;
+    uint64_t teleports;
+} mc_move_state;
+
+/* Default config: one state (index 0) with walk-like limits
+   (6 u/s, accel disabled, rise 10 u/s, fall 60 u/s). */
+void mc_move_config_default(mc_move_config *cfg);
+int mc_move_config_validate(const mc_move_config *cfg);
+void mc_move_init(mc_move_state *st, const mc_move_config *cfg);
+mc_verdict mc_move_update(mc_move_state *st, const mc_move_config *cfg,
+                          const mc_move_sample *sample, mc_result *out);
+/* Overwrite the reference position after the server rejects/corrects a move
+   (rubber-banding). Does not change debt. Invalid values are ignored. */
+void mc_move_set_position(mc_move_state *st, const double pos[3]);
+double mc_move_score(const mc_move_state *st, const mc_move_config *cfg);
 
 /* ------------------------------------------------------------------------ */
 /* Action rate limiting                                                     */
