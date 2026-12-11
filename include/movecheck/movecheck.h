@@ -5,7 +5,7 @@
  *
  * Independent checkers, each with a caller-owned config and state struct:
  *
- *   mc_clock_*  speedhack / clock-drift detection (in progress)
+ *   mc_clock_*  speedhack / clock-drift detection (client time vs server time)
  *
  * Properties of every function in this header:
  *   - no heap allocation, no global mutable state, no I/O;
@@ -71,6 +71,55 @@ typedef struct mc_result {
 const char *mc_reason_name(uint32_t reason_bit);
 /* "ok", "suspect", "violation" or "unknown". */
 const char *mc_verdict_name(mc_verdict verdict);
+
+/* ------------------------------------------------------------------------ */
+/* Clock / speedhack detection                                              */
+/* ------------------------------------------------------------------------ */
+/*
+ * Feed one call per client packet that carries a client simulation time
+ * (e.g. tick_number * tick_interval), together with the server's monotonic
+ * receive time. The checker keeps a "time credit" bucket:
+ *
+ *   credit += (server_elapsed * (1 + drift_tolerance)) - client_elapsed
+ *   credit  = min(credit, credit_cap), floored at -credit_cap
+ *
+ * An honest client never drives credit below credit_cap - (Dmax - Dmin),
+ * where Dmax - Dmin is the spread of one-way delay (jitter + lag spikes) the
+ * player experiences, so there are no false positives while that spread
+ * stays below credit_cap. A client whose clock runs at rate r > 1 loses
+ * credit at (r - 1 - drift_tolerance) seconds per second and is flagged
+ * after at most credit_cap / (r - 1 - drift_tolerance) seconds.
+ * See docs/design.md for the derivation.
+ */
+
+typedef struct mc_clock_config {
+    double credit_cap;       /* seconds of client-time lead tolerated. Default 0.5 */
+    double drift_tolerance;  /* fractional clock-rate allowance. Default 0.01 (1%) */
+    double suspect_score;    /* score at or above which verdict is SUSPECT. Default 0.5 */
+    double max_time;         /* |time| above this is invalid input. Default 1e9 */
+} mc_clock_config;
+
+typedef struct mc_clock_state {
+    double last_server;   /* server time of the last accepted packet */
+    double last_client;   /* highest client time seen */
+    double credit;        /* seconds, in [-credit_cap, credit_cap] */
+    uint32_t initialized;
+    uint32_t reasons_seen; /* OR of all reasons raised since init */
+    uint64_t packets;
+    uint64_t invalid;
+    uint64_t stale;
+} mc_clock_state;
+
+void mc_clock_config_default(mc_clock_config *cfg);
+/* Returns 0 if cfg is usable, -1 otherwise. */
+int mc_clock_config_validate(const mc_clock_config *cfg);
+void mc_clock_init(mc_clock_state *st, const mc_clock_config *cfg);
+/* out may be NULL. Returns out->verdict. */
+mc_verdict mc_clock_update(mc_clock_state *st, const mc_clock_config *cfg,
+                           double client_time, double server_time,
+                           mc_result *out);
+/* Current score without feeding a packet. */
+double mc_clock_score(const mc_clock_state *st, const mc_clock_config *cfg);
 
 #ifdef __cplusplus
 }

@@ -17,7 +17,8 @@ option(MOVECHECK_WERROR "Treat warnings as errors" OFF)
 include(cmake/MovecheckWarnings.cmake)
 
 add_library(movecheck
-    src/common.c)
+    src/common.c
+    src/clock.c)
 add_library(movecheck::movecheck ALIAS movecheck)
 
 target_include_directories(movecheck PUBLIC ${PROJECT_SOURCE_DIR}/include)
