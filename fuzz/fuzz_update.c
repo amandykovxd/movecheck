@@ -204,9 +204,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p[0] = rd_raw(&r);
                 p[1] = rd_raw(&r);
                 p[2] = rd_raw(&r);
-                mc_move_set_position(&ms, p);
-                require(isfinite(ms.last_pos[0]) && isfinite(ms.last_pos[1]) &&
-                        isfinite(ms.last_pos[2]));
+                mc_move_set_position(&ms, &mcfg, p);
+                require(fabs(ms.last_pos[0]) <= mcfg.max_coord &&
+                        fabs(ms.last_pos[1]) <= mcfg.max_coord &&
+                        fabs(ms.last_pos[2]) <= mcfg.max_coord);
             } else {
                 (void)mc_reason_name((uint32_t)rd_u8(&r) << (op & 7u));
                 (void)mc_verdict_name((mc_verdict)(op >> 4));

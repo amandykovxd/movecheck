@@ -89,10 +89,12 @@ double mc_move_score(const mc_move_state *st, const mc_move_config *cfg)
     return move_score(st, cfg);
 }
 
-void mc_move_set_position(mc_move_state *st, const double pos[3])
+void mc_move_set_position(mc_move_state *st, const mc_move_config *cfg, const double pos[3])
 {
-    if (!st || !pos || !st->initialized) return;
-    if (!mc_finite(pos[0]) || !mc_finite(pos[1]) || !mc_finite(pos[2])) return;
+    if (!st || !cfg || !pos || !st->initialized) return;
+    if (!mc_in_range(pos[0], cfg->max_coord) || !mc_in_range(pos[1], cfg->max_coord) ||
+        !mc_in_range(pos[2], cfg->max_coord))
+        return;
     st->last_pos[0] = pos[0];
     st->last_pos[1] = pos[1];
     st->last_pos[2] = pos[2];

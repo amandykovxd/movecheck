@@ -251,8 +251,9 @@ void mc_move_init(mc_move_state *st, const mc_move_config *cfg);
 mc_verdict mc_move_update(mc_move_state *st, const mc_move_config *cfg,
                           const mc_move_sample *sample, mc_result *out);
 /* Overwrite the reference position after the server rejects/corrects a move
-   (rubber-banding). Does not change debt. Invalid values are ignored. */
-void mc_move_set_position(mc_move_state *st, const double pos[3]);
+   (rubber-banding). Does not change debt. Ignored if the state is not
+   initialized or any coordinate is non-finite or above cfg->max_coord. */
+void mc_move_set_position(mc_move_state *st, const mc_move_config *cfg, const double pos[3]);
 double mc_move_score(const mc_move_state *st, const mc_move_config *cfg);
 
 /* ------------------------------------------------------------------------ */
