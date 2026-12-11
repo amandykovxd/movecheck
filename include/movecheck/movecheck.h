@@ -96,6 +96,8 @@ typedef struct mc_clock_config {
     double credit_cap;       /* seconds of client-time lead tolerated. Default 0.5 */
     double drift_tolerance;  /* fractional clock-rate allowance. Default 0.01 (1%) */
     double suspect_score;    /* score at or above which verdict is SUSPECT. Default 0.5 */
+    double rate_window;      /* seconds per sample of the rate estimate. Default 2.0 */
+    double rate_smoothing;   /* EWMA weight of a new rate sample, (0,1]. Default 0.3 */
     double max_time;         /* |time| above this is invalid input. Default 1e9 */
 } mc_clock_config;
 
@@ -103,6 +105,10 @@ typedef struct mc_clock_state {
     double last_server;   /* server time of the last accepted packet */
     double last_client;   /* highest client time seen */
     double credit;        /* seconds, in [-credit_cap, credit_cap] */
+    double win_server;    /* rate-estimate window anchor (server time) */
+    double win_client;    /* rate-estimate window anchor (client time) */
+    double rate;          /* smoothed client/server clock-rate estimate (1.0 = honest) */
+    uint32_t has_rate;    /* nonzero once rate holds at least one window */
     uint32_t initialized;
     uint32_t reasons_seen; /* OR of all reasons raised since init */
     uint64_t packets;

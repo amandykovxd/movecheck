@@ -54,6 +54,9 @@ static void test_defaults_validate(void)
     c.drift_tolerance = NAN;
     CHECK(mc_clock_config_validate(&c) == -1);
     mc_clock_config_default(&c);
+    c.rate_smoothing = 1.5;
+    CHECK(mc_clock_config_validate(&c) == -1);
+    mc_clock_config_default(&c);
     c.max_time = INFINITY;
     CHECK(mc_clock_config_validate(&c) == -1);
 }
@@ -199,6 +202,36 @@ static void test_lag_spike_above_cap_flags(void)
     CHECK(feed(&c, g_pkts, n, NULL) < 0.0);
 }
 
+static void test_slow_clock_not_flagged_rate_reported(void)
+{
+    mc_clock_config c;
+    mc_clock_state st;
+    int i;
+    mc_clock_config_default(&c);
+    mc_clock_init(&st, &c);
+    for (i = 0; i < 1200; i++) {
+        mc_result r;
+        mc_clock_update(&st, &c, 0.5 * i * TICK, i * TICK, &r);
+        CHECK(r.verdict == MC_VERDICT_OK);
+    }
+    CHECK(st.has_rate);
+    CHECK_NEAR(st.rate, 0.5, 0.01);
+}
+
+static void test_rate_estimate_speedhack(void)
+{
+    mc_clock_config c;
+    mc_clock_state st;
+    int i;
+    mc_clock_config_default(&c);
+    mc_clock_init(&st, &c);
+    CHECK(!st.has_rate);
+    for (i = 0; i < 1200; i++) mc_clock_update(&st, &c, 1.3 * i * TICK, i * TICK, NULL);
+    CHECK(st.has_rate);
+    CHECK_NEAR(st.rate, 1.3, 0.01);
+    CHECK(st.reasons_seen & MC_REASON_CLOCK_AHEAD);
+}
+
 static void test_invalid_inputs(void)
 {
     mc_clock_config c;
@@ -299,6 +332,8 @@ int main(void)
     RUN(test_property_honest_jitter);
     RUN(test_lag_spike_below_cap_ok);
     RUN(test_lag_spike_above_cap_flags);
+    RUN(test_slow_clock_not_flagged_rate_reported);
+    RUN(test_rate_estimate_speedhack);
     RUN(test_invalid_inputs);
     RUN(test_reorder_and_duplicates);
     RUN(test_forward_jump_is_violation_and_bounded);

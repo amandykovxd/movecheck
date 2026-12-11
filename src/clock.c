@@ -13,6 +13,8 @@ void mc_clock_config_default(mc_clock_config *cfg)
     cfg->credit_cap = 0.5;
     cfg->drift_tolerance = 0.01;
     cfg->suspect_score = 0.5;
+    cfg->rate_window = 2.0;
+    cfg->rate_smoothing = 0.3;
     cfg->max_time = 1e9;
 }
 
@@ -22,6 +24,8 @@ int mc_clock_config_validate(const mc_clock_config *cfg)
     if (!mc_finite(cfg->credit_cap) || cfg->credit_cap < 1e-6 || cfg->credit_cap > 1e6) return -1;
     if (!mc_finite(cfg->drift_tolerance) || cfg->drift_tolerance < 0.0 || cfg->drift_tolerance >= 1.0) return -1;
     if (!mc_finite(cfg->suspect_score) || cfg->suspect_score <= 0.0 || cfg->suspect_score > 1.0) return -1;
+    if (!mc_finite(cfg->rate_window) || cfg->rate_window < 1e-3 || cfg->rate_window > 1e6) return -1;
+    if (!mc_finite(cfg->rate_smoothing) || cfg->rate_smoothing <= 0.0 || cfg->rate_smoothing > 1.0) return -1;
     if (!mc_finite(cfg->max_time) || cfg->max_time <= 0.0 || cfg->max_time > 1e12) return -1;
     return 0;
 }
@@ -75,6 +79,8 @@ mc_verdict mc_clock_update(mc_clock_state *st, const mc_clock_config *cfg,
         st->last_server = server_time;
         st->last_client = client_time;
         st->credit = cfg->credit_cap;
+        st->win_server = server_time;
+        st->win_client = client_time;
         return mc_emit(out, MC_VERDICT_OK, 0, 0.0);
     }
 
@@ -103,6 +109,22 @@ mc_verdict mc_clock_update(mc_clock_state *st, const mc_clock_config *cfg,
 
         st->last_server = server_time;
         if (dc > 0.0) st->last_client = client_time;
+    }
+
+    /* Informational clock-rate estimate over windows of >= rate_window
+       seconds of server time. Not used for the verdict. */
+    {
+        const double span = st->last_server - st->win_server;
+        if (span >= cfg->rate_window) {
+            const double sample = (st->last_client - st->win_client) / span;
+            if (!st->has_rate) {
+                st->rate = sample;
+                st->has_rate = 1;
+            } else
+                st->rate += cfg->rate_smoothing * (sample - st->rate);
+            st->win_server = st->last_server;
+            st->win_client = st->last_client;
+        }
     }
 
     score = clock_score(st, cfg);
