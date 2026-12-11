@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * Speedhack / clock-drift detection with a bounded "time credit" bucket.
- * See docs/design.md for the model and the false-positive bound.
+ * The model and the false-positive bound are summarized in the README.
  */
 #include "mc_internal.h"
 

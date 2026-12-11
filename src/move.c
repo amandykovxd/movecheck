@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * Movement validation. Every check is expressed as displacement (game units)
- * beyond what the limits allow; see the comment in movecheck.h and
- * docs/design.md.
+ * beyond what the limits allow; see the comment in movecheck.h.
  */
 #include "mc_internal.h"
 

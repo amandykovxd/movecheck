@@ -9,8 +9,46 @@ Client-side anticheat can be bypassed; an authoritative server should still
 sanity-check what clients *claim*. movecheck is a small, engine-agnostic
 library you call on the server once per received input.
 
-> Status: **early development.** Clock/speedhack, movement and action-rate
-> checkers are implemented and tested. The API will change before 1.0.
+> Status: **early development, not released yet.** The three checkers below
+> are implemented, unit/property tested, fuzzed and green in CI. Packaging
+> (install/find_package/pkg-config), a C++ wrapper, examples, an evaluation
+> simulator and longer design docs are **not done yet** — see
+> [Status and roadmap](#status-and-roadmap). The API will change before 1.0.
+
+## Threat model
+
+What server-side checks like these **can** catch, given the server receives
+the client's claimed time, position and actions:
+
+- **Clock speedhacks** (client simulation runs faster than real time): the
+  client claims more simulated time than the server saw pass.
+- **Movement beyond what the game allows**: too fast for the current
+  movement state, teleports, rising/hovering without support, moving through
+  geometry (the last two need your engine's collision queries via callbacks).
+- **Action cadence violations**: firing faster than the weapon's RPM, ability
+  spam, forged action timestamps.
+
+What they **cannot** catch:
+
+- Aimbots, triggerbots, wallhacks/ESP, radar, information leaks. Those need
+  server-side visibility culling, statistical aim analysis or client-side
+  protection.
+- Cheats that stay inside the configured limits: a 1.04x speed cheat with a
+  5% tolerance, a lag switch that stays within the delay spread you tolerate,
+  macros that fire exactly at the legal rate.
+- Anything when the server trusts the client for the state that defines the
+  limits (e.g. the client says "I'm in a vehicle"). Limits must come from
+  server-side state.
+
+Bounded gains you are explicitly allowing (see the checker sections below):
+
+- `mc_clock`: an attacker can bank at most `credit_cap` seconds of extra time
+  plus `drift_tolerance` seconds per second.
+- `mc_move`: `speed_tolerance` (default 5%) above each limit, plus `budget`
+  units of accumulated overshoot before a violation; at most
+  `teleport_distance` in one step without an immediate verdict.
+- `mc_rate`: actions may come `tolerance` seconds early, and the debt leaks
+  at `budget_recovery` per second.
 
 ## Clock / speedhack checker (`mc_clock`)
 
@@ -57,8 +95,6 @@ mc_clock_update(&player, &cfg, client_tick * tick_interval, server_monotonic_now
 if (r.verdict == MC_VERDICT_VIOLATION) { /* resync / flag / kick per your policy */ }
 ```
 
-No heap allocation, no global state, no I/O; thread-compatible (one state
-per player).
 
 ## Movement checker (`mc_move`)
 
@@ -127,13 +163,71 @@ mc_rate_update(&st, &rifle, shot_client_time, &r);
 if (r.reasons & MC_RATE_REJECT_MASK) { /* don't apply this shot */ }
 ```
 
+## Guarantees
+
+- No heap allocation, no global mutable state, no I/O; you own the config
+  and state structs. Thread-compatible: one state per player, different
+  players may be updated on different threads.
+- Total: every update function accepts any input (NaN, infinities, huge
+  values, reordered or duplicated packets) without crashing or producing a
+  non-finite score; invalid input is reported as `MC_REASON_INVALID_INPUT`
+  and leaves the state untouched. Checked by a libFuzzer target (120 s per CI
+  run), a seeded `fuzz_smoke` CTest on every compiler, and an ASan/UBSan
+  build of the whole test suite.
+- Deterministic: IEEE-754 doubles using only `+ - * /`, comparisons and
+  `sqrt`; built with `-ffp-contract=off` on GCC/Clang. A golden-hash test
+  (`tests/test_determinism.c`) checks bit-identical results on Linux
+  x86-64 (gcc, clang), macOS arm64 and Windows x64 (MSVC) in CI. Don't build
+  with `-ffast-math` or `/fp:fast`.
+
 ## Building
+
+Plain C99, no dependencies beyond libm. Either compile the four files in
+`src/` into your project with `include/` on the include path, or:
 
 ```sh
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
+
+Options: `MOVECHECK_BUILD_TESTS`, `MOVECHECK_WERROR`,
+`MOVECHECK_SANITIZE` (ASan+UBSan), `MOVECHECK_BUILD_FUZZ` (clang/libFuzzer).
+`add_subdirectory(movecheck)` works and builds tests only when top-level.
+There are no install rules yet ([#5](https://github.com/amandykovxd/movecheck/issues/5)).
+
+## Limitations
+
+- Needs a client timestamp or tick number in your protocol; without it
+  `mc_clock` can't work. Limits must come from server-side state.
+- `mc_clock` tolerates lag spikes only up to `credit_cap`; a longer spike is
+  indistinguishable from a burst of forged time and is flagged (there is a
+  test that pins this down). After a violation, recovery takes up to
+  `credit_cap / drift_tolerance` seconds unless you re-init
+  ([#11](https://github.com/amandykovxd/movecheck/issues/11)).
+- `mc_move` knows nothing about slopes, ladders, water or scripted motion
+  unless you model them as states, `extra_allowance` or hooks. Sustained
+  clock speedhacks with legal per-tick movement are not caught by `mc_move`;
+  run `mc_clock` too.
+- `mc_rate` in client-timestamp mode rejects honest actions that arrive
+  reordered ([#10](https://github.com/amandykovxd/movecheck/issues/10)).
+- No real-traffic evaluation yet. Detection times quoted above are the
+  closed-form bounds, asserted by unit tests on synthetic traces.
+
+## Status and roadmap
+
+Done: `mc_clock`, `mc_move`, `mc_rate`; unit and property tests; fuzzing;
+sanitizers; determinism test; CI on Linux/macOS/Windows.
+
+Not done yet (contributions welcome; *good first issue* ones are small):
+
+- [#4](https://github.com/amandykovxd/movecheck/issues/4) C++11 wrapper header
+- [#5](https://github.com/amandykovxd/movecheck/issues/5) CMake install, `find_package`, pkg-config
+- [#6](https://github.com/amandykovxd/movecheck/issues/6) examples (quickstart, minimal UDP server)
+- [#7](https://github.com/amandykovxd/movecheck/issues/7) evaluation simulator and a measured detection / false-positive table
+- [#8](https://github.com/amandykovxd/movecheck/issues/8) design document with full derivations
+- [#9](https://github.com/amandykovxd/movecheck/issues/9) Godot / Unreal integration snippets
+- [#10](https://github.com/amandykovxd/movecheck/issues/10), [#11](https://github.com/amandykovxd/movecheck/issues/11), [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13), [#14](https://github.com/amandykovxd/movecheck/issues/14): reorder window for `mc_rate`, clock resync API, fuzz corpus, single-header build, state serialization
 
 ## License
 
