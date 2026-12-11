@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.14)
+
+project(movecheck
+    VERSION 0.1.0
+    DESCRIPTION "Server-side movement and timing validation for multiplayer games"
+    HOMEPAGE_URL "https://github.com/amandykovxd/movecheck"
+    LANGUAGES C)
+
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(MOVECHECK_TOP_LEVEL ON)
+else()
+    set(MOVECHECK_TOP_LEVEL OFF)
+endif()
+
+option(MOVECHECK_WERROR "Treat warnings as errors" OFF)
+
+include(cmake/MovecheckWarnings.cmake)
+
+add_library(movecheck
+    src/common.c)
+add_library(movecheck::movecheck ALIAS movecheck)
+
+target_include_directories(movecheck PUBLIC ${PROJECT_SOURCE_DIR}/include)
+set_target_properties(movecheck PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+    VERSION ${PROJECT_VERSION}
+    SOVERSION ${PROJECT_VERSION_MAJOR}
+    WINDOWS_EXPORT_ALL_SYMBOLS ON)
+movecheck_set_warnings(movecheck)
+# Determinism: forbid fused multiply-add contraction so results do not
+# depend on whether the target has FMA instructions.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(movecheck PRIVATE -ffp-contract=off)
+endif()
+# sqrt/isfinite: libm is a separate library on most non-Apple Unix systems.
+if(UNIX AND NOT APPLE)
+    target_link_libraries(movecheck PUBLIC m)
+endif()
