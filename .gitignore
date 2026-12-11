@@ -1,0 +1,9 @@
+build*/
+.DS_Store
+/out/
+/.vscode/
+/.idea/
+crash-*
+leak-*
+timeout-*
+/fuzz/corpus-work/
