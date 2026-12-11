@@ -51,3 +51,43 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure --timeout 120
+
+  sanitizers:
+    name: asan-ubsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CC: clang
+      CXX: clang++
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DMOVECHECK_SANITIZE=ON -DMOVECHECK_WERROR=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 300
+
+  fuzz:
+    name: libfuzzer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMOVECHECK_BUILD_FUZZ=ON -DMOVECHECK_BUILD_TESTS=OFF -DMOVECHECK_BUILD_TOOLS=OFF -DMOVECHECK_BUILD_EXAMPLES=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Fuzz for 120 seconds
+        run: |
+          mkdir -p corpus
+          ./build/fuzz/fuzz_update -max_total_time=120 -max_len=4096 -print_final_stats=1 corpus

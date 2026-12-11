@@ -14,6 +14,7 @@ endif()
 
 option(MOVECHECK_BUILD_TESTS "Build unit and property tests" ${MOVECHECK_TOP_LEVEL})
 option(MOVECHECK_BUILD_FUZZ "Build the libFuzzer target (clang only)" OFF)
+option(MOVECHECK_SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(MOVECHECK_WERROR "Treat warnings as errors" OFF)
 
 include(cmake/MovecheckWarnings.cmake)
@@ -42,6 +43,17 @@ endif()
 # sqrt/isfinite: libm is a separate library on most non-Apple Unix systems.
 if(UNIX AND NOT APPLE)
     target_link_libraries(movecheck PUBLIC m)
+endif()
+
+if(MOVECHECK_SANITIZE)
+    if(MSVC)
+        message(FATAL_ERROR "MOVECHECK_SANITIZE is only supported with GCC/Clang")
+    endif()
+    set(MOVECHECK_SAN_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_compile_options(${MOVECHECK_SAN_FLAGS})
+    add_link_options(${MOVECHECK_SAN_FLAGS})
+    target_compile_options(movecheck PRIVATE ${MOVECHECK_SAN_FLAGS})
+    target_link_options(movecheck PUBLIC ${MOVECHECK_SAN_FLAGS})
 endif()
 
 if(MOVECHECK_BUILD_TESTS)
