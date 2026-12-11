@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "movecheck/movecheck.h"
 #include "mc_test.h"
+#include "mc_prng.h"
 
 #include <string.h>
 
@@ -124,6 +125,80 @@ static void test_within_drift_tolerance_never_flags(void)
     CHECK(ms < 1e-6);
 }
 
+/* Property: delay spread below credit_cap, clock drift below
+   drift_tolerance, loss, duplication and reordering never produce a
+   violation, and the score never exceeds spread / cap. */
+static void test_property_honest_jitter(void)
+{
+    mc_clock_config c;
+    int seed;
+    mc_clock_config_default(&c);
+    for (seed = 1; seed <= 300; seed++) {
+        mc_prng r;
+        int i, n = 0;
+        double spread, dmin, drift, loss, ms, offset;
+        mc_prng_seed(&r, (uint64_t)seed);
+        spread = mc_prng_range(&r, 0.0, 0.95 * c.credit_cap);
+        dmin = mc_prng_range(&r, 0.0, 0.3);
+        drift = mc_prng_range(&r, -0.009, 0.009);
+        loss = mc_prng_range(&r, 0.0, 0.3);
+        offset = mc_prng_range(&r, -1e5, 1e5);
+        for (i = 0; i < 3000 && n < MAXP - 2; i++) {
+            double real = i * TICK;
+            pkt p;
+            if (mc_prng_unit(&r) < loss) continue;
+            p.client = offset + real * (1.0 + drift);
+            p.server = 100.0 + real + dmin + spread * mc_prng_unit(&r);
+            g_pkts[n++] = p;
+            if (mc_prng_unit(&r) < 0.02) { /* duplicate with its own delay */
+                p.server = 100.0 + real + dmin + spread * mc_prng_unit(&r);
+                g_pkts[n++] = p;
+            }
+        }
+        CHECK(feed(&c, g_pkts, n, &ms) < 0.0);
+        CHECK(ms <= spread / c.credit_cap + 1e-6);
+    }
+}
+
+/* A lag spike holds packets and releases them in a burst. */
+static int build_spike(double spike_start, double spike_len, double base)
+{
+    int i, n = 0;
+    for (i = 0; i < 1800; i++) {
+        double real = i * TICK;
+        double arrive = real + base;
+        if (real >= spike_start && real < spike_start + spike_len)
+            arrive = spike_start + spike_len + base;
+        g_pkts[n].client = real;
+        g_pkts[n].server = arrive;
+        n++;
+    }
+    return n;
+}
+
+static void test_lag_spike_below_cap_ok(void)
+{
+    mc_clock_config c;
+    int n;
+    mc_clock_config_default(&c);
+    n = build_spike(10.0, 0.45, 0.04);
+    CHECK(feed(&c, g_pkts, n, NULL) < 0.0);
+}
+
+static void test_lag_spike_above_cap_flags(void)
+{
+    /* Documented limitation: a spike longer than credit_cap is
+       indistinguishable from a burst of forged time. */
+    mc_clock_config c;
+    int n;
+    mc_clock_config_default(&c);
+    n = build_spike(10.0, 0.8, 0.04);
+    CHECK(feed(&c, g_pkts, n, NULL) > 0.0);
+    c.credit_cap = 1.0;
+    n = build_spike(10.0, 0.8, 0.04);
+    CHECK(feed(&c, g_pkts, n, NULL) < 0.0);
+}
+
 static void test_invalid_inputs(void)
 {
     mc_clock_config c;
@@ -221,6 +296,9 @@ int main(void)
     RUN(test_speedhack_2x_detect_time);
     RUN(test_speedhack_1_1x_detect_time);
     RUN(test_within_drift_tolerance_never_flags);
+    RUN(test_property_honest_jitter);
+    RUN(test_lag_spike_below_cap_ok);
+    RUN(test_lag_spike_above_cap_flags);
     RUN(test_invalid_inputs);
     RUN(test_reorder_and_duplicates);
     RUN(test_forward_jump_is_violation_and_bounded);
