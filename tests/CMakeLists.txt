@@ -22,3 +22,8 @@ if(MSVC)
     target_compile_definitions(fuzz_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 add_test(NAME fuzz_smoke COMMAND fuzz_smoke 20000 1)
+
+movecheck_add_test(test_determinism test_determinism.c)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_determinism PRIVATE -ffp-contract=off)
+endif()
