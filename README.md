@@ -9,9 +9,9 @@ Client-side anticheat can be bypassed; an authoritative server should still
 sanity-check what clients *claim*. movecheck is a small, engine-agnostic
 library you call on the server once per received input.
 
-> Status: **early development.** The clock/speedhack checker is implemented
-> and tested. Movement validation and action-rate limiting are next (see the
-> issues). The API will change before 1.0.
+> Status: **early development.** The clock/speedhack checker and the action
+> rate checker are implemented and tested. Movement validation is next. The
+> API will change before 1.0.
 
 ## Clock / speedhack checker (`mc_clock`)
 
@@ -60,6 +60,32 @@ if (r.verdict == MC_VERDICT_VIOLATION) { /* resync / flag / kick per your policy
 
 No heap allocation, no global state, no I/O; thread-compatible (one state
 per player).
+
+## Action rate checker (`mc_rate`)
+
+Validates action cadence such as weapon fire rate with the Generic Cell Rate
+Algorithm: an action at `t` conforms if `t >= TAT - tolerance`, then
+`TAT = max(t, TAT) + min_interval`. Nonconforming actions should be dropped
+by the game (`r.reasons & MC_RATE_REJECT_MASK`); they don't advance the
+schedule, so a client firing 1.5x too fast gets every other shot rejected.
+Each one adds 1 to a leaky debt; VIOLATION when it reaches `budget`.
+
+Actions sent no faster than `min_interval` and observed through a delay
+spread of at most `tolerance` always conform. Prefer timing actions by the
+client's (clock-validated) timestamp: then `tolerance` only has to cover
+frame quantization.
+
+```c
+mc_rate_config rifle;
+mc_rate_config_default(&rifle);
+rifle.min_interval = 60.0 / 600.0;   /* 600 RPM */
+rifle.tolerance = 0.02;
+mc_rate_state st;                    /* one per player per weapon */
+mc_rate_init(&st, &rifle);
+
+mc_rate_update(&st, &rifle, shot_client_time, &r);
+if (r.reasons & MC_RATE_REJECT_MASK) { /* don't apply this shot */ }
+```
 
 ## Building
 
