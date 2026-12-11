@@ -144,7 +144,7 @@ static void test_teleport_ok_flag_and_set_position(void)
     mc_move_update(&st, &c, &s, &r);
     CHECK(r.reasons & MC_REASON_TELEPORT);
     p[0] = 500.05;
-    mc_move_set_position(&st, p);
+    mc_move_set_position(&st, &c, p);
     s = sample(4 * TICK, 500.1, 0, 0, 0);
     mc_move_update(&st, &c, &s, &r);
     CHECK(!(r.reasons & MC_REASON_TELEPORT));

@@ -12,3 +12,18 @@ endfunction()
 movecheck_add_test(test_clock test_clock.c)
 movecheck_add_test(test_move test_move.c)
 movecheck_add_test(test_rate test_rate.c)
+
+# Fuzz target driven by a seeded random generator; runs on every compiler.
+add_executable(fuzz_smoke ${PROJECT_SOURCE_DIR}/fuzz/fuzz_update.c ${PROJECT_SOURCE_DIR}/fuzz/standalone.c)
+target_link_libraries(fuzz_smoke PRIVATE movecheck::movecheck)
+target_include_directories(fuzz_smoke PRIVATE ${PROJECT_SOURCE_DIR}/tools)
+movecheck_set_warnings(fuzz_smoke)
+if(MSVC)
+    target_compile_definitions(fuzz_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME fuzz_smoke COMMAND fuzz_smoke 20000 1)
+
+movecheck_add_test(test_determinism test_determinism.c)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_determinism PRIVATE -ffp-contract=off)
+endif()
