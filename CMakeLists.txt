@@ -20,6 +20,7 @@ include(cmake/MovecheckWarnings.cmake)
 add_library(movecheck
     src/common.c
     src/clock.c
+    src/move.c
     src/rate.c)
 add_library(movecheck::movecheck ALIAS movecheck)
 
