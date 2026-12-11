@@ -1,0 +1,12 @@
+function(movecheck_add_test name)
+    add_executable(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE movecheck::movecheck)
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/tools)
+    movecheck_set_warnings(${name})
+    if(MSVC)
+        target_compile_definitions(${name} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+movecheck_add_test(test_clock test_clock.c)

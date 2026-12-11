@@ -1,0 +1,230 @@
+/* SPDX-License-Identifier: MIT */
+#include "movecheck/movecheck.h"
+#include "mc_test.h"
+
+#include <string.h>
+
+#define TICK (1.0 / 60.0)
+#define MAXP 20000
+
+typedef struct pkt {
+    double client;
+    double server;
+} pkt;
+
+static int by_server(const void *a, const void *b)
+{
+    const pkt *x = (const pkt *)a, *y = (const pkt *)b;
+    if (x->server < y->server) return -1;
+    if (x->server > y->server) return 1;
+    return 0;
+}
+
+static pkt g_pkts[MAXP];
+
+/* Feeds packets in arrival order. Returns first server time with a
+   VIOLATION, or -1. Also reports the max score seen. */
+static double feed(const mc_clock_config *cfg, pkt *p, int n, double *max_score)
+{
+    mc_clock_state st;
+    double first = -1.0;
+    int i;
+    qsort(p, (size_t)n, sizeof *p, by_server);
+    mc_clock_init(&st, cfg);
+    if (max_score) *max_score = 0.0;
+    for (i = 0; i < n; i++) {
+        mc_result r;
+        mc_clock_update(&st, cfg, p[i].client, p[i].server, &r);
+        if (max_score && r.score > *max_score) *max_score = r.score;
+        if (r.verdict == MC_VERDICT_VIOLATION && first < 0.0) first = p[i].server;
+    }
+    return first;
+}
+
+static void test_defaults_validate(void)
+{
+    mc_clock_config c;
+    mc_clock_config_default(&c);
+    CHECK(mc_clock_config_validate(&c) == 0);
+    CHECK(mc_clock_config_validate(NULL) == -1);
+    c.credit_cap = 0.0;
+    CHECK(mc_clock_config_validate(&c) == -1);
+    mc_clock_config_default(&c);
+    c.drift_tolerance = NAN;
+    CHECK(mc_clock_config_validate(&c) == -1);
+    mc_clock_config_default(&c);
+    c.max_time = INFINITY;
+    CHECK(mc_clock_config_validate(&c) == -1);
+}
+
+static void test_honest_constant_latency(void)
+{
+    mc_clock_config c;
+    int i, n = 0;
+    double ms;
+    mc_clock_config_default(&c);
+    for (i = 0; i < 3600; i++) {
+        g_pkts[n].client = 1000.0 + i * TICK;
+        g_pkts[n].server = 5.0 + i * TICK + 0.080;
+        n++;
+    }
+    CHECK(feed(&c, g_pkts, n, &ms) < 0.0);
+    CHECK(ms < 1e-9);
+}
+
+static void test_speedhack_2x_detect_time(void)
+{
+    mc_clock_config c;
+    int i, n = 0;
+    double t, expected;
+    mc_clock_config_default(&c);
+    for (i = 0; i < 600; i++) {
+        double real = i * TICK;
+        g_pkts[n].client = 2.0 * real;
+        g_pkts[n].server = real + 0.05;
+        n++;
+    }
+    t = feed(&c, g_pkts, n, NULL) - 0.05;
+    expected = c.credit_cap / (2.0 - 1.0 - c.drift_tolerance);
+    CHECK(t > 0.0);
+    CHECK(fabs(t - expected) <= 2.0 * TICK);
+}
+
+static void test_speedhack_1_1x_detect_time(void)
+{
+    mc_clock_config c;
+    int i, n = 0;
+    double t, expected;
+    mc_clock_config_default(&c);
+    for (i = 0; i < 1200; i++) {
+        double real = i * TICK;
+        g_pkts[n].client = 1.1 * real;
+        g_pkts[n].server = real + 0.05;
+        n++;
+    }
+    t = feed(&c, g_pkts, n, NULL) - 0.05;
+    expected = c.credit_cap / (1.1 - 1.0 - c.drift_tolerance);
+    CHECK(t > 0.0);
+    CHECK(fabs(t - expected) <= 2.0 * TICK);
+}
+
+static void test_within_drift_tolerance_never_flags(void)
+{
+    mc_clock_config c;
+    int i, n = 0;
+    double ms;
+    mc_clock_config_default(&c);
+    for (i = 0; i < 18000; i++) { /* 5 minutes */
+        double real = i * TICK;
+        g_pkts[n].client = (1.0 + 0.0099) * real;
+        g_pkts[n].server = real + 0.05;
+        n++;
+    }
+    CHECK(feed(&c, g_pkts, n, &ms) < 0.0);
+    CHECK(ms < 1e-6);
+}
+
+static void test_invalid_inputs(void)
+{
+    mc_clock_config c;
+    mc_clock_state st, before;
+    mc_result r;
+    mc_clock_config_default(&c);
+    mc_clock_init(&st, &c);
+    mc_clock_update(&st, &c, 1.0, 1.0, &r);
+    CHECK(r.verdict == MC_VERDICT_OK && r.reasons == 0);
+    memcpy(&before, &st, sizeof st);
+
+    mc_clock_update(&st, &c, NAN, 2.0, &r);
+    CHECK(r.reasons == MC_REASON_INVALID_INPUT);
+    CHECK(r.verdict == MC_VERDICT_SUSPECT);
+    mc_clock_update(&st, &c, 2.0, INFINITY, &r);
+    CHECK(r.reasons == MC_REASON_INVALID_INPUT);
+    mc_clock_update(&st, &c, 1e300, 2.0, &r);
+    CHECK(r.reasons == MC_REASON_INVALID_INPUT);
+    mc_clock_update(&st, &c, -INFINITY, 2.0, &r);
+    CHECK(r.reasons == MC_REASON_INVALID_INPUT);
+    mc_clock_update(&st, &c, 2.0, 0.5, &r); /* server time backwards */
+    CHECK(r.reasons == MC_REASON_INVALID_INPUT);
+    CHECK(st.invalid == 5);
+    CHECK(st.credit == before.credit);
+    CHECK(st.last_client == before.last_client);
+    CHECK(st.last_server == before.last_server);
+
+    CHECK(mc_clock_update(NULL, &c, 1.0, 1.0, &r) == MC_VERDICT_SUSPECT);
+    CHECK(mc_clock_update(&st, NULL, 1.0, 1.0, NULL) == MC_VERDICT_SUSPECT);
+}
+
+static void test_reorder_and_duplicates(void)
+{
+    mc_clock_config c;
+    mc_clock_state st;
+    mc_result r;
+    mc_clock_config_default(&c);
+    mc_clock_init(&st, &c);
+    mc_clock_update(&st, &c, 0.0, 0.0, &r);
+    mc_clock_update(&st, &c, 0.2, 0.2, &r);
+    mc_clock_update(&st, &c, 0.1, 0.21, &r); /* older packet arrives late */
+    CHECK(r.reasons & MC_REASON_STALE);
+    CHECK(r.verdict == MC_VERDICT_OK);
+    mc_clock_update(&st, &c, 0.1, 0.21, &r); /* exact duplicate */
+    CHECK(r.reasons & MC_REASON_STALE);
+    CHECK(st.stale == 2);
+    CHECK(st.last_client == 0.2);
+}
+
+static void test_forward_jump_is_violation_and_bounded(void)
+{
+    mc_clock_config c;
+    mc_clock_state st;
+    mc_result r;
+    mc_clock_config_default(&c);
+    mc_clock_init(&st, &c);
+    mc_clock_update(&st, &c, 0.0, 0.0, &r);
+    mc_clock_update(&st, &c, 100.0, 0.016, &r);
+    CHECK(r.verdict == MC_VERDICT_VIOLATION);
+    CHECK(r.reasons & MC_REASON_CLOCK_AHEAD);
+    CHECK(r.score == 1.0);
+    CHECK(st.credit == -c.credit_cap);
+}
+
+static void test_credit_never_exceeds_cap_after_idle(void)
+{
+    /* Idle for an hour, then burst more than cap of client time. */
+    mc_clock_config c;
+    mc_clock_state st;
+    mc_result r;
+    int i;
+    mc_clock_config_default(&c);
+    mc_clock_init(&st, &c);
+    mc_clock_update(&st, &c, 0.0, 0.0, &r);
+    mc_clock_update(&st, &c, 0.0, 3600.0, &r);
+    CHECK(st.credit == c.credit_cap);
+    for (i = 1; i <= 60; i++) mc_clock_update(&st, &c, i * TICK, 3600.0, &r);
+    CHECK(r.verdict == MC_VERDICT_VIOLATION);
+}
+
+static void test_names(void)
+{
+    CHECK(strcmp(mc_reason_name(MC_REASON_TELEPORT), "teleport") == 0);
+    CHECK(strcmp(mc_reason_name(0), "unknown") == 0);
+    CHECK(strcmp(mc_reason_name(MC_REASON_SPEED | MC_REASON_RATE), "unknown") == 0);
+    CHECK(strcmp(mc_verdict_name(MC_VERDICT_VIOLATION), "violation") == 0);
+    CHECK(strcmp(mc_verdict_name((mc_verdict)7), "unknown") == 0);
+    CHECK(strcmp(mc_version(), MOVECHECK_VERSION_STRING) == 0);
+}
+
+int main(void)
+{
+    RUN(test_defaults_validate);
+    RUN(test_honest_constant_latency);
+    RUN(test_speedhack_2x_detect_time);
+    RUN(test_speedhack_1_1x_detect_time);
+    RUN(test_within_drift_tolerance_never_flags);
+    RUN(test_invalid_inputs);
+    RUN(test_reorder_and_duplicates);
+    RUN(test_forward_jump_is_violation_and_bounded);
+    RUN(test_credit_never_exceeds_cap_after_idle);
+    RUN(test_names);
+    TEST_MAIN_END();
+}

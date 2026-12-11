@@ -12,6 +12,7 @@ else()
     set(MOVECHECK_TOP_LEVEL OFF)
 endif()
 
+option(MOVECHECK_BUILD_TESTS "Build unit and property tests" ${MOVECHECK_TOP_LEVEL})
 option(MOVECHECK_WERROR "Treat warnings as errors" OFF)
 
 include(cmake/MovecheckWarnings.cmake)
@@ -38,4 +39,9 @@ endif()
 # sqrt/isfinite: libm is a separate library on most non-Apple Unix systems.
 if(UNIX AND NOT APPLE)
     target_link_libraries(movecheck PUBLIC m)
+endif()
+
+if(MOVECHECK_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
 endif()
