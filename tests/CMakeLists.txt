@@ -10,3 +10,4 @@ function(movecheck_add_test name)
 endfunction()
 
 movecheck_add_test(test_clock test_clock.c)
+movecheck_add_test(test_rate test_rate.c)

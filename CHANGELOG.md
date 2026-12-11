@@ -12,5 +12,7 @@ the API).
 - `mc_clock`: speedhack / clock-drift detection with a bounded time-credit
   bucket, reason codes, continuous score and an informational clock-rate
   estimate.
+- `mc_rate`: action cadence (fire rate) validation using GCRA with a jitter
+  tolerance and a leaky violation budget.
 - Unit and property tests (CTest), CI on Linux (gcc, clang), macOS (clang)
   and Windows (MSVC).

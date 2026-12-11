@@ -19,7 +19,8 @@ include(cmake/MovecheckWarnings.cmake)
 
 add_library(movecheck
     src/common.c
-    src/clock.c)
+    src/clock.c
+    src/rate.c)
 add_library(movecheck::movecheck ALIAS movecheck)
 
 target_include_directories(movecheck PUBLIC ${PROJECT_SOURCE_DIR}/include)
