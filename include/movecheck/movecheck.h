@@ -16,7 +16,7 @@
  *     threads concurrently; one state struct must not be updated concurrently;
  *   - deterministic: the same inputs and config produce the same outputs.
  *     All arithmetic is IEEE-754 double precision using +, -, *, / and sqrt
- *     only (see docs/design.md, "Numerics");
+ *     only (see README, "Guarantees");
  *   - total: any input value, including NaN, +/-inf and huge magnitudes, is
  *     handled without crashing and without producing a non-finite score.
  *     Update functions require a config that passed the matching
@@ -92,7 +92,7 @@ const char *mc_verdict_name(mc_verdict verdict);
  * stays below credit_cap. A client whose clock runs at rate r > 1 loses
  * credit at (r - 1 - drift_tolerance) seconds per second and is flagged
  * after at most credit_cap / (r - 1 - drift_tolerance) seconds.
- * See docs/design.md for the derivation.
+ * The derivation is summarized in the README.
  */
 
 typedef struct mc_clock_config {
