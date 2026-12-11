@@ -20,3 +20,12 @@ the API).
   tolerance and a leaky violation budget.
 - Unit and property tests (CTest), CI on Linux (gcc, clang), macOS (clang)
   and Windows (MSVC).
+- libFuzzer target for all update functions with invariant checks, a
+  `fuzz_smoke` CTest that runs it on every compiler, an ASan/UBSan build
+  option (`MOVECHECK_SANITIZE`), and a cross-platform determinism test.
+
+### Changed
+
+- `mc_move_set_position` now takes the config and ignores coordinates
+  outside `max_coord`. Found by fuzzing: a huge reference position could
+  overflow the velocity estimate.
