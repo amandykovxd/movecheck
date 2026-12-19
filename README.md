@@ -11,8 +11,8 @@ library you call on the server once per received input.
 
 > Status: **early development, not released yet.** The three checkers below
 > are implemented, unit/property tested, fuzzed and green in CI. Packaging
-> (install/find_package/pkg-config), a C++ wrapper, examples, an evaluation
-> simulator and longer design docs are **not done yet** — see
+> (install/find_package/pkg-config), a C++ wrapper, examples and longer
+> design docs are **not done yet** — see
 > [Status and roadmap](#status-and-roadmap). The API will change before 1.0.
 
 ## Threat model
@@ -182,6 +182,143 @@ mc_rate_update(&st, &rifle, shot_client_time, &r);
 if (r.reasons & MC_RATE_REJECT_MASK) { /* don't apply this shot */ }
 ```
 
+## Evaluation (synthetic traces)
+
+`tools/mcsim` generates seeded player sessions, delivers their packets to the
+checkers **in server arrival order**, and reports per configuration:
+
+- **honest FPR**: share of honest sessions with at least one VIOLATION (when
+  none are flagged, the 95% upper bound is given in parentheses);
+- **detection**: share of cheating sessions flagged by a packet sent at or
+  after the cheat started, so earlier false alarms don't count;
+- **time to detect**: median / p95 seconds from cheat onset to the arrival of
+  the first flagged packet.
+
+**These traces are synthetic.** The network profiles below are plausible
+parameter choices, not fitted to real traffic, so read the numbers as how
+the checkers behave under the stated model, not as a prediction for your
+game. Measured with:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
+./build/tools/mcsim --seed 1    # 2000 honest + 500 cheating sessions per cell, 120 s each
+```
+
+on macOS arm64 (Apple clang 21); results may differ in the last digit on
+other platforms because the simulator uses libm's `log`/`pow`/`sin`/`cos`.
+
+Model: the client runs a 60 Hz simulation on its own clock (honest drift
+within ±0.2%) and sends one packet per tick with its time and position.
+Each player gets a base one-way delay from the profile's range plus
+exponential jitter, an occasional Pareto-tailed extra delay (capped at 1 s),
+Gilbert-Elliott burst loss, duplicates, and lag spikes that hold packets and
+release them together. Honest players run (mostly at the 6 u/s limit), stop,
+jump (0.9 u high) and fire 600 RPM bursts; shots are reliable messages, a lost
+one is resent one RTT later. Cheats start 20-60 s into the session:
+
+- clock speedhack 1.1x / 1.3x / 2x: the client clock and its packet rate both
+  run faster, movement per tick stays legal;
+- movement speed 1.1x / 1.3x; one teleport of 3-30 units; fly up to 3-6 units
+  and hover;
+- rapid fire 1.1x-2x, with shots timed between frames (at most one 144 Hz
+  frame of delay).
+
+Network profiles:
+
+| profile | base delay | jitter mean | tail p / xm | avg loss | dup | spikes/min, length |
+|---|---|---|---|---|---|---|
+| LAN | 1-5 ms | 0.5 ms | 0.001 / 5 ms | 0.02% | 0.05% | 0.0, 0-0 ms |
+| good | 15-50 ms | 3.0 ms | 0.005 / 20 ms | 0.33% | 0.10% | 0.2, 50-200 ms |
+| typical | 30-100 ms | 8.0 ms | 0.01 / 40 ms | 2.31% | 0.20% | 1.0, 100-400 ms |
+| poor | 80-250 ms | 20.0 ms | 0.03 / 80 ms | 9.13% | 0.50% | 3.0, 200-800 ms |
+
+### `mc_clock` (drift_tolerance 0.01)
+
+Cells: detection rate, median / p95 time to detect.
+
+| profile | credit_cap | honest FPR | clock 1.1x | clock 1.3x | clock 2x |
+|---|---|---|---|---|---|
+| LAN | 0.25 s | 0 (<0.15%) | 100.0%, 2.79 / 2.86 s | 100.0%, 0.88 / 0.89 s | 100.0%, 0.27 / 0.28 s |
+| LAN | 0.50 s | 0 (<0.15%) | 100.0%, 5.57 / 5.70 s | 100.0%, 1.74 / 1.76 s | 100.0%, 0.52 / 0.53 s |
+| LAN | 1.00 s | 0 (<0.15%) | 100.0%, 11.12 / 11.37 s | 100.0%, 3.46 / 3.50 s | 100.0%, 1.03 / 1.04 s |
+| good | 0.25 s | 0 (<0.15%) | 100.0%, 2.73 / 2.82 s | 100.0%, 0.88 / 0.91 s | 100.0%, 0.29 / 0.31 s |
+| good | 0.50 s | 0 (<0.15%) | 100.0%, 5.52 / 5.66 s | 100.0%, 1.74 / 1.78 s | 100.0%, 0.54 / 0.56 s |
+| good | 1.00 s | 0 (<0.15%) | 100.0%, 11.08 / 11.32 s | 100.0%, 3.47 / 3.51 s | 100.0%, 1.05 / 1.07 s |
+| typical | 0.25 s | 19.60% | 100.0%, 2.64 / 2.79 s | 100.0%, 0.88 / 0.93 s | 100.0%, 0.31 / 0.35 s |
+| typical | 0.50 s | 0 (<0.15%) | 100.0%, 5.40 / 5.60 s | 100.0%, 1.74 / 1.80 s | 100.0%, 0.56 / 0.61 s |
+| typical | 1.00 s | 0 (<0.15%) | 100.0%, 10.94 / 11.26 s | 100.0%, 3.46 / 3.53 s | 100.0%, 1.07 / 1.11 s |
+| poor | 0.25 s | 94.20% | 100.0%, 1.33 / 2.66 s | 100.0%, 0.64 / 1.00 s | 100.0%, 0.32 / 0.47 s |
+| poor | 0.50 s | 49.45% | 100.0%, 3.79 / 5.41 s | 100.0%, 1.48 / 1.86 s | 100.0%, 0.57 / 0.73 s |
+| poor | 1.00 s | 0 (<0.15%) | 100.0%, 9.35 / 11.06 s | 100.0%, 3.20 / 3.59 s | 100.0%, 1.07 / 1.23 s |
+
+`credit_cap` has to exceed the longest lag spike: the poor profile has spikes
+up to 0.8 s, so caps of 0.25 and 0.5 s give false positives there, and 1 s
+doesn't. On LAN, detection times match the bound
+`credit_cap / (r - 1 - drift_tolerance)`; on worse connections they are
+shorter because jitter has already used up part of the credit.
+
+### `mc_move` (defaults: 6 u/s, 5% tolerance, budget 2, flat-ground hook)
+
+| profile | honest FPR | speed 1.1x | speed 1.3x | teleport | fly/hover |
+|---|---|---|---|---|---|
+| LAN | 0 (<0.15%) | 100.0%, 11.56 / 40.16 s | 100.0%, 1.34 / 6.38 s | 100.0%, 0.01 / 0.02 s | 100.0%, 0.87 / 1.81 s |
+| good | 0 (<0.15%) | 100.0%, 11.50 / 33.59 s | 100.0%, 1.38 / 6.76 s | 100.0%, 0.04 / 0.06 s | 100.0%, 0.91 / 1.83 s |
+| typical | 0 (<0.15%) | 100.0%, 11.98 / 36.31 s | 100.0%, 1.42 / 6.60 s | 100.0%, 0.08 / 0.12 s | 100.0%, 0.96 / 1.88 s |
+| poor | 0 (<0.15%) | 99.8%, 11.57 / 35.42 s | 100.0%, 1.59 / 6.37 s | 99.8%, 0.20 / 0.28 s | 100.0%, 1.13 / 2.02 s |
+
+A 1.1x speed cheat is only 5% above the tolerated speed, so it takes a while
+to use up the budget, and longer when the player isn't running flat out.
+A step shorter than `teleport_distance` is only flagged once its excess
+exceeds `budget`, so short teleports are not guaranteed to be caught; 1 of
+500 went unflagged on the poor profile.
+
+### `mc_rate` (600 RPM, budget 3, recovery 0.2/s)
+
+"client" times actions by the client's timestamp, "server" by the server
+receive time. In client mode, honest shots that arrive after a newer one
+are rejected as stale but not charged; that is most of the "honest shots
+rejected" column and grows with loss and jitter
+([#10](https://github.com/amandykovxd/movecheck/issues/10)).
+
+<details>
+<summary>Full table</summary>
+
+| profile | timing | tolerance | honest FPR | honest shots rejected | fire 1.1x | fire 1.3x | fire 1.5x | fire 2x |
+|---|---|---|---|---|---|---|---|---|
+| LAN | client | 20 ms | 0 (<0.15%) | 0.001% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | client | 50 ms | 0 (<0.15%) | 0.001% | 96.8%, 22.28 / 56.44 s | 100.0%, 3.62 / 9.00 s | 100.0%, 2.34 / 6.11 s | 100.0%, 1.51 / 4.78 s |
+| LAN | client | 100 ms | 0 (<0.15%) | 0.001% | 0% | 100.0%, 5.05 / 13.82 s | 100.0%, 3.03 / 7.47 s | 100.0%, 1.60 / 5.11 s |
+| LAN | server | 20 ms | 0 (<0.15%) | 0.021% | 100.0%, 5.71 / 13.41 s | 100.0%, 2.39 / 5.94 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | server | 50 ms | 0 (<0.15%) | 0.005% | 96.8%, 23.25 / 58.41 s | 100.0%, 3.62 / 9.00 s | 100.0%, 2.34 / 6.11 s | 100.0%, 1.51 / 4.78 s |
+| LAN | server | 100 ms | 0 (<0.15%) | 0.000% | 0% | 100.0%, 5.02 / 13.82 s | 100.0%, 3.00 / 7.47 s | 100.0%, 1.60 / 5.11 s |
+| good | client | 20 ms | 0 (<0.15%) | 0.203% | 100.0%, 5.72 / 13.98 s | 100.0%, 2.46 / 6.31 s | 100.0%, 1.87 / 5.18 s | 100.0%, 1.58 / 4.53 s |
+| good | client | 50 ms | 0 (<0.15%) | 0.203% | 96.4%, 24.75 / 58.47 s | 100.0%, 3.82 / 8.72 s | 100.0%, 2.62 / 6.89 s | 100.0%, 1.64 / 4.78 s |
+| good | client | 100 ms | 0 (<0.15%) | 0.203% | 0% | 100.0%, 5.41 / 13.08 s | 100.0%, 3.27 / 8.05 s | 100.0%, 1.76 / 4.99 s |
+| good | server | 20 ms | 0.30% | 0.713% | 100.0%, 5.28 / 11.97 s | 100.0%, 2.40 / 6.31 s | 100.0%, 1.85 / 5.18 s | 100.0%, 1.53 / 4.50 s |
+| good | server | 50 ms | 0.05% | 0.385% | 97.8%, 22.73 / 51.79 s | 100.0%, 3.75 / 8.80 s | 100.0%, 2.61 / 6.85 s | 100.0%, 1.64 / 4.77 s |
+| good | server | 100 ms | 0 (<0.15%) | 0.050% | 0% | 100.0%, 5.37 / 13.05 s | 100.0%, 3.26 / 8.01 s | 100.0%, 1.76 / 4.96 s |
+| typical | client | 20 ms | 0 (<0.15%) | 2.169% | 100.0%, 5.92 / 14.64 s | 100.0%, 2.55 / 6.23 s | 100.0%, 1.93 / 5.39 s | 100.0%, 1.84 / 4.55 s |
+| typical | client | 50 ms | 0 (<0.15%) | 2.169% | 85.4%, 31.30 / 66.99 s | 100.0%, 3.78 / 9.10 s | 100.0%, 2.67 / 6.32 s | 100.0%, 1.96 / 4.87 s |
+| typical | client | 100 ms | 0 (<0.15%) | 2.169% | 0% | 100.0%, 5.86 / 14.10 s | 100.0%, 3.37 / 7.93 s | 100.0%, 2.10 / 4.95 s |
+| typical | server | 20 ms | 91.95% | 5.753% | 100.0%, 2.35 / 8.56 s | 100.0%, 1.48 / 4.89 s | 100.0%, 1.36 / 4.60 s | 100.0%, 1.26 / 4.12 s |
+| typical | server | 50 ms | 28.05% | 2.693% | 100.0%, 11.21 / 32.53 s | 100.0%, 3.00 / 7.88 s | 100.0%, 2.14 / 6.01 s | 100.0%, 1.80 / 4.67 s |
+| typical | server | 100 ms | 3.00% | 1.072% | 44.6%, 36.79 / 78.53 s | 100.0%, 4.58 / 12.29 s | 100.0%, 2.91 / 7.28 s | 100.0%, 2.00 / 4.88 s |
+| poor | client | 20 ms | 0 (<0.15%) | 10.811% | 100.0%, 9.26 / 22.42 s | 100.0%, 2.97 / 7.27 s | 100.0%, 2.41 / 6.05 s | 100.0%, 1.91 / 5.16 s |
+| poor | client | 50 ms | 0 (<0.15%) | 10.811% | 9.8%, 43.20 / 89.56 s | 100.0%, 5.12 / 12.98 s | 100.0%, 3.48 / 8.08 s | 100.0%, 2.11 / 5.52 s |
+| poor | client | 100 ms | 0 (<0.15%) | 10.811% | 0% | 100.0%, 11.08 / 30.52 s | 100.0%, 4.79 / 11.64 s | 100.0%, 2.34 / 6.07 s |
+| poor | server | 20 ms | 100.00% | 20.484% | 100.0%, 0.76 / 3.70 s | 100.0%, 0.91 / 3.92 s | 100.0%, 0.96 / 4.06 s | 100.0%, 0.88 / 3.79 s |
+| poor | server | 50 ms | 100.00% | 11.399% | 100.0%, 0.99 / 4.86 s | 100.0%, 1.07 / 4.27 s | 100.0%, 1.09 / 4.17 s | 100.0%, 0.93 / 3.82 s |
+| poor | server | 100 ms | 91.80% | 5.842% | 99.8%, 4.83 / 37.21 s | 100.0%, 2.40 / 9.75 s | 100.0%, 2.16 / 6.61 s | 100.0%, 1.39 / 4.72 s |
+
+</details>
+
+In client mode the tolerance only has to cover timestamp noise, so honest
+FPR is 0 on every profile; 20 ms catches 1.1x rapid fire, 100 ms does not.
+Server-receive timing needs a tolerance above the jitter and spikes of the
+connection: with 20-50 ms it flags most honest players on the typical and
+poor profiles, and in those rows the detection numbers are inflated by the
+same false alarms.
+
 ## Guarantees
 
 - No heap allocation, no global mutable state, no I/O; you own the config
@@ -211,7 +348,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 Options: `MOVECHECK_BUILD_TESTS`, `MOVECHECK_WERROR`,
-`MOVECHECK_SANITIZE` (ASan+UBSan), `MOVECHECK_BUILD_FUZZ` (clang/libFuzzer).
+`MOVECHECK_SANITIZE` (ASan+UBSan), `MOVECHECK_BUILD_FUZZ` (clang/libFuzzer),
+`MOVECHECK_BUILD_TOOLS` (the `mcsim` simulator).
 `add_subdirectory(movecheck)` works and builds tests only when top-level.
 There are no install rules yet ([#5](https://github.com/amandykovxd/movecheck/issues/5)).
 
@@ -230,20 +368,20 @@ There are no install rules yet ([#5](https://github.com/amandykovxd/movecheck/is
   run `mc_clock` too.
 - `mc_rate` in client-timestamp mode rejects honest actions that arrive
   reordered ([#10](https://github.com/amandykovxd/movecheck/issues/10)).
-- No real-traffic evaluation yet. Detection times quoted above are the
-  closed-form bounds, asserted by unit tests on synthetic traces.
+- No real-traffic evaluation yet. The numbers in
+  [Evaluation](#evaluation-synthetic-traces) come from synthetic traces.
 
 ## Status and roadmap
 
 Done: `mc_clock` (with `mc_clock_resync`), `mc_move`, `mc_rate`; unit and property tests; fuzzing;
-sanitizers; determinism test; CI on Linux/macOS/Windows.
+sanitizers; determinism test; CI on Linux/macOS/Windows; `mcsim`
+evaluation simulator.
 
 Not done yet (contributions welcome; *good first issue* ones are small):
 
 - [#4](https://github.com/amandykovxd/movecheck/issues/4) C++11 wrapper header
 - [#5](https://github.com/amandykovxd/movecheck/issues/5) CMake install, `find_package`, pkg-config
 - [#6](https://github.com/amandykovxd/movecheck/issues/6) examples (quickstart, minimal UDP server)
-- [#7](https://github.com/amandykovxd/movecheck/issues/7) evaluation simulator and a measured detection / false-positive table
 - [#8](https://github.com/amandykovxd/movecheck/issues/8) design document with full derivations
 - [#9](https://github.com/amandykovxd/movecheck/issues/9) Godot / Unreal integration snippets
 - [#10](https://github.com/amandykovxd/movecheck/issues/10), [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13), [#14](https://github.com/amandykovxd/movecheck/issues/14): reorder window for `mc_rate`, fuzz corpus, single-header build, state serialization
