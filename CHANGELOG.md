@@ -20,6 +20,11 @@ the API).
   tolerance and a leaky violation budget.
 - Unit and property tests (CTest), CI on Linux (gcc, clang), macOS (clang)
   and Windows (MSVC).
+- `mc_clock_resync`: refills the time-credit bucket and re-anchors the
+  clock checker after the server has corrected a client's clock, so an
+  honest client is judged from scratch instead of staying in VIOLATION for
+  up to `credit_cap / drift_tolerance` seconds. New `resyncs` counter in
+  `mc_clock_state` (#11).
 - libFuzzer target for all update functions with invariant checks, a
   `fuzz_smoke` CTest that runs it on every compiler, an ASan/UBSan build
   option (`MOVECHECK_SANITIZE`), and a cross-platform determinism test.

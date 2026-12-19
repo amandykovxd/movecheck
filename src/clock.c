@@ -50,6 +50,30 @@ double mc_clock_score(const mc_clock_state *st, const mc_clock_config *cfg)
     return clock_score(st, cfg);
 }
 
+int mc_clock_resync(mc_clock_state *st, const mc_clock_config *cfg,
+                    double client_time, double server_time)
+{
+    if (!st) return -1;
+    if (!cfg || !mc_in_range(client_time, cfg->max_time) ||
+        !mc_in_range(server_time, cfg->max_time) ||
+        (st->initialized && server_time < st->last_server)) {
+        st->invalid++;
+        st->reasons_seen |= MC_REASON_INVALID_INPUT;
+        return -1;
+    }
+
+    st->initialized = 1;
+    st->last_server = server_time;
+    st->last_client = client_time;
+    st->credit = cfg->credit_cap;
+    /* Restart the rate window: the correction moved the client clock, so
+       a window spanning it would measure the jump, not the clock rate. */
+    st->win_server = server_time;
+    st->win_client = client_time;
+    st->resyncs++;
+    return 0;
+}
+
 mc_verdict mc_clock_update(mc_clock_state *st, const mc_clock_config *cfg,
                            double client_time, double server_time,
                            mc_result *out)

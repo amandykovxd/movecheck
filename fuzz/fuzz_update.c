@@ -208,6 +208,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 require(fabs(ms.last_pos[0]) <= mcfg.max_coord &&
                         fabs(ms.last_pos[1]) <= mcfg.max_coord &&
                         fabs(ms.last_pos[2]) <= mcfg.max_coord);
+            } else if (op & 0x20) {
+                ct = rd_val(&r, ct, 1.0 / 1024.0);
+                st = rd_val(&r, st, 1.0 / 1024.0);
+                if (mc_clock_resync(&cs, &cc, ct, st) == 0) {
+                    require(cs.initialized && cs.credit == cc.credit_cap);
+                    require(cs.last_client == ct && cs.last_server == st);
+                }
+                require(cs.credit >= -cc.credit_cap && cs.credit <= cc.credit_cap);
+                require(isfinite(mc_clock_score(&cs, &cc)));
             } else {
                 (void)mc_reason_name((uint32_t)rd_u8(&r) << (op & 7u));
                 (void)mc_verdict_name((mc_verdict)(op >> 4));
