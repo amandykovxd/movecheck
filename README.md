@@ -92,8 +92,27 @@ mc_clock_init(&player, &cfg);
 /* for every input packet, in arrival order */
 mc_result r;
 mc_clock_update(&player, &cfg, client_tick * tick_interval, server_monotonic_now, &r);
-if (r.verdict == MC_VERDICT_VIOLATION) { /* resync / flag / kick per your policy */ }
+if (r.verdict == MC_VERDICT_VIOLATION) { /* correct / flag / kick per your policy */ }
 ```
+
+**Recovering after a violation.** Left alone, the bucket sits at
+`-credit_cap` after a sustained speedhack and an honest clock only earns
+back `drift_tolerance` seconds per second, so the player stays in VIOLATION
+for up to `credit_cap / drift_tolerance` seconds (50 s with the defaults).
+If your server corrects the client's clock (rewinds it to the server tick),
+call `mc_clock_resync` with the times of the first packet the client sent
+after applying the correction:
+
+```c
+/* client acknowledged the correction in this packet */
+mc_clock_resync(&player, &cfg, client_tick * tick_interval, server_monotonic_now);
+```
+
+This refills the bucket and re-anchors the checker; counters, `reasons_seen`
+and the new `resyncs` counter are kept. Drop packets the client sent before
+the correction, and only resync when you really corrected the client: each
+resync gives the client a fresh `credit_cap` of lead, so resyncing on every
+violation without correcting anything lets a speedhack run unchecked.
 
 
 ## Movement checker (`mc_move`)
@@ -203,8 +222,8 @@ There are no install rules yet ([#5](https://github.com/amandykovxd/movecheck/is
 - `mc_clock` tolerates lag spikes only up to `credit_cap`; a longer spike is
   indistinguishable from a burst of forged time and is flagged (there is a
   test that pins this down). After a violation, recovery takes up to
-  `credit_cap / drift_tolerance` seconds unless you re-init
-  ([#11](https://github.com/amandykovxd/movecheck/issues/11)).
+  `credit_cap / drift_tolerance` seconds unless the server corrects the
+  client and calls `mc_clock_resync`.
 - `mc_move` knows nothing about slopes, ladders, water or scripted motion
   unless you model them as states, `extra_allowance` or hooks. Sustained
   clock speedhacks with legal per-tick movement are not caught by `mc_move`;
@@ -216,7 +235,7 @@ There are no install rules yet ([#5](https://github.com/amandykovxd/movecheck/is
 
 ## Status and roadmap
 
-Done: `mc_clock`, `mc_move`, `mc_rate`; unit and property tests; fuzzing;
+Done: `mc_clock` (with `mc_clock_resync`), `mc_move`, `mc_rate`; unit and property tests; fuzzing;
 sanitizers; determinism test; CI on Linux/macOS/Windows.
 
 Not done yet (contributions welcome; *good first issue* ones are small):
@@ -227,7 +246,7 @@ Not done yet (contributions welcome; *good first issue* ones are small):
 - [#7](https://github.com/amandykovxd/movecheck/issues/7) evaluation simulator and a measured detection / false-positive table
 - [#8](https://github.com/amandykovxd/movecheck/issues/8) design document with full derivations
 - [#9](https://github.com/amandykovxd/movecheck/issues/9) Godot / Unreal integration snippets
-- [#10](https://github.com/amandykovxd/movecheck/issues/10), [#11](https://github.com/amandykovxd/movecheck/issues/11), [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13), [#14](https://github.com/amandykovxd/movecheck/issues/14): reorder window for `mc_rate`, clock resync API, fuzz corpus, single-header build, state serialization
+- [#10](https://github.com/amandykovxd/movecheck/issues/10), [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13), [#14](https://github.com/amandykovxd/movecheck/issues/14): reorder window for `mc_rate`, fuzz corpus, single-header build, state serialization
 
 ## License
 
