@@ -312,6 +312,125 @@ static void test_credit_never_exceeds_cap_after_idle(void)
     CHECK(r.verdict == MC_VERDICT_VIOLATION);
 }
 
+/* 2x speedhack for 3 s: flagged after ~0.5 s, and by the end the bucket
+   is at its floor of -credit_cap. Returns the last real time fed. */
+static double drive_to_violation(mc_clock_state *st, const mc_clock_config *c)
+{
+    int i;
+    double real = 0.0;
+    mc_clock_init(st, c);
+    for (i = 0; i < 180; i++) {
+        real = i * TICK;
+        mc_clock_update(st, c, 2.0 * real, real, NULL);
+    }
+    return mc_clock_score(st, c) >= 1.0 ? real : -1.0;
+}
+
+static void test_resync_recovers_immediately(void)
+{
+    mc_clock_config c;
+    mc_clock_state st;
+    mc_result r;
+    double t0;
+    uint64_t packets, stale;
+    int i, bad = 0;
+    mc_clock_config_default(&c);
+    t0 = drive_to_violation(&st, &c);
+    CHECK(t0 > 0.0);
+    CHECK(st.credit == -c.credit_cap);
+    packets = st.packets;
+    stale = st.stale;
+
+    /* Server rewinds the client to real time; first packet after that. */
+    CHECK(mc_clock_resync(&st, &c, t0 + TICK, t0 + TICK + 0.05) == 0);
+    CHECK(st.credit == c.credit_cap);
+    CHECK(mc_clock_score(&st, &c) == 0.0);
+    CHECK(st.resyncs == 1);
+    CHECK(st.packets == packets && st.stale == stale);
+    CHECK(st.reasons_seen & MC_REASON_CLOCK_AHEAD);
+
+    for (i = 2; i < 600; i++) {
+        double real = t0 + i * TICK;
+        mc_clock_update(&st, &c, real, real + 0.05, &r);
+        if (r.verdict != MC_VERDICT_OK) bad++;
+    }
+    CHECK(bad == 0);
+}
+
+static void test_without_resync_recovery_is_slow(void)
+{
+    /* Documents why resync exists: from -cap, an honest clock regains
+       drift_tolerance s of credit per second. */
+    mc_clock_config c;
+    mc_clock_state st;
+    mc_result r;
+    double t0, recovered = -1.0;
+    int i;
+    mc_clock_config_default(&c);
+    t0 = drive_to_violation(&st, &c);
+    CHECK(t0 > 0.0);
+    for (i = 1; i < 60 * 120; i++) {
+        double real = t0 + i * TICK;
+        /* client resumes at an honest rate from where it left off */
+        mc_clock_update(&st, &c, 2.0 * t0 + i * TICK, real, &r);
+        if (r.verdict == MC_VERDICT_OK) {
+            recovered = i * TICK;
+            break;
+        }
+    }
+    /* score < suspect_score needs credit > cap/2, i.e. 1.5 * cap of credit */
+    CHECK_NEAR(recovered, 1.5 * c.credit_cap / c.drift_tolerance, 2.0 * TICK);
+}
+
+static void test_resync_still_detects_speedhack(void)
+{
+    mc_clock_config c;
+    mc_clock_state st;
+    mc_result r;
+    double t0, first = -1.0, expected;
+    int i;
+    mc_clock_config_default(&c);
+    t0 = drive_to_violation(&st, &c);
+    CHECK(mc_clock_resync(&st, &c, t0, t0) == 0);
+    for (i = 1; i < 600 && first < 0.0; i++) {
+        double real = i * TICK;
+        mc_clock_update(&st, &c, t0 + 2.0 * real, t0 + real, &r);
+        if (r.verdict == MC_VERDICT_VIOLATION) first = real;
+    }
+    expected = c.credit_cap / (2.0 - 1.0 - c.drift_tolerance);
+    CHECK(fabs(first - expected) <= 2.0 * TICK);
+}
+
+static void test_resync_invalid_and_uninitialized(void)
+{
+    mc_clock_config c;
+    mc_clock_state st, before;
+    mc_clock_config_default(&c);
+    mc_clock_init(&st, &c);
+
+    CHECK(mc_clock_resync(NULL, &c, 0.0, 0.0) == -1);
+    CHECK(mc_clock_resync(&st, NULL, 0.0, 0.0) == -1);
+    CHECK(mc_clock_resync(&st, &c, NAN, 0.0) == -1);
+    CHECK(mc_clock_resync(&st, &c, 0.0, INFINITY) == -1);
+    CHECK(mc_clock_resync(&st, &c, 2e9, 0.0) == -1);
+    CHECK(st.invalid == 4);
+    CHECK(!st.initialized && st.resyncs == 0);
+
+    /* Resync on a fresh state initializes it. */
+    CHECK(mc_clock_resync(&st, &c, 50.0, 10.0) == 0);
+    CHECK(st.initialized && st.credit == c.credit_cap);
+    CHECK(st.last_client == 50.0 && st.last_server == 10.0);
+
+    /* Client time may go backwards; server time may not. */
+    CHECK(mc_clock_resync(&st, &c, 40.0, 11.0) == 0);
+    CHECK(st.last_client == 40.0);
+    memcpy(&before, &st, sizeof st);
+    CHECK(mc_clock_resync(&st, &c, 41.0, 10.5) == -1);
+    CHECK(st.invalid == before.invalid + 1);
+    CHECK(st.credit == before.credit && st.last_client == before.last_client &&
+          st.last_server == before.last_server && st.resyncs == before.resyncs);
+}
+
 static void test_names(void)
 {
     CHECK(strcmp(mc_reason_name(MC_REASON_TELEPORT), "teleport") == 0);
@@ -338,6 +457,10 @@ int main(void)
     RUN(test_reorder_and_duplicates);
     RUN(test_forward_jump_is_violation_and_bounded);
     RUN(test_credit_never_exceeds_cap_after_idle);
+    RUN(test_resync_recovers_immediately);
+    RUN(test_without_resync_recovery_is_slow);
+    RUN(test_resync_still_detects_speedhack);
+    RUN(test_resync_invalid_and_uninitialized);
     RUN(test_names);
     TEST_MAIN_END();
 }
