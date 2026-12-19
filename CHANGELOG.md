@@ -25,6 +25,9 @@ the API).
   honest client is judged from scratch instead of staying in VIOLATION for
   up to `credit_cap / drift_tolerance` seconds. New `resyncs` counter in
   `mc_clock_state` (#11).
+- `tools/mcsim`: seeded evaluation simulator reporting false positive rate,
+  detection rate and time to detect for all three checkers over synthetic
+  network profiles; measured results are in the README (#7).
 - libFuzzer target for all update functions with invariant checks, a
   `fuzz_smoke` CTest that runs it on every compiler, an ASan/UBSan build
   option (`MOVECHECK_SANITIZE`), and a cross-platform determinism test.
