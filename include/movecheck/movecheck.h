@@ -117,6 +117,7 @@ typedef struct mc_clock_state {
     uint64_t packets;
     uint64_t invalid;
     uint64_t stale;
+    uint64_t resyncs;     /* successful mc_clock_resync() calls */
 } mc_clock_state;
 
 void mc_clock_config_default(mc_clock_config *cfg);
@@ -129,6 +130,28 @@ mc_verdict mc_clock_update(mc_clock_state *st, const mc_clock_config *cfg,
                            mc_result *out);
 /* Current score without feeding a packet. */
 double mc_clock_score(const mc_clock_state *st, const mc_clock_config *cfg);
+/*
+ * Re-anchor the checker after the server has forced a time correction on
+ * the client (e.g. rewound it to the server's tick). Refills the credit
+ * bucket to credit_cap and takes (client_time, server_time) as the new
+ * reference point, so the next packets are judged from scratch instead of
+ * crawling back from -credit_cap at drift_tolerance seconds per second.
+ * Counters, reasons_seen and the rate estimate are kept; resyncs is
+ * incremented. Works on an uninitialized state too (it initializes it).
+ *
+ * Only call it once the client has actually applied the correction, with
+ * the times of the first packet sent after it, and drop packets the client
+ * sent before the correction. Every resync hands the client a fresh
+ * credit_cap, so resyncing on every violation without correcting the client
+ * lets a speedhack through; rate-limit resyncs or act on st->resyncs.
+ *
+ * Returns 0 on success. Returns -1 and changes nothing except the invalid
+ * counter if st or cfg is NULL, a time is non-finite or above max_time, or
+ * server_time is older than the last accepted server time. client_time may
+ * go backwards: that is what a correction usually does.
+ */
+int mc_clock_resync(mc_clock_state *st, const mc_clock_config *cfg,
+                    double client_time, double server_time);
 
 /* ------------------------------------------------------------------------ */
 /* Movement validation                                                      */
