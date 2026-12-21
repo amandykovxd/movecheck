@@ -48,7 +48,9 @@ Bounded gains you are explicitly allowing (see the checker sections below):
   units of accumulated overshoot before a violation; at most
   `teleport_distance` in one step without an immediate verdict.
 - `mc_rate`: actions may come `tolerance` seconds early, and the debt leaks
-  at `budget_recovery` per second.
+  at `budget_recovery` per second. With `reorder_window`, a client can also
+  fill gaps it left in the last `reorder_window` seconds, but never get
+  above the rate.
 
 ## Clock / speedhack checker (`mc_clock`)
 
@@ -182,6 +184,44 @@ mc_rate_update(&st, &rifle, shot_client_time, &r);
 if (r.reasons & MC_RATE_REJECT_MASK) { /* don't apply this shot */ }
 ```
 
+**Actions that arrive out of order.** Actions are fed in arrival order, and
+with client timestamps some arrive after newer ones (loss and
+retransmission, jitter, lag spikes). By default such an action is rejected
+as `MC_REASON_STALE` without debt, which drops honest shots on bad
+connections. Set `reorder_window` to check them instead:
+
+```c
+rifle.reorder_window = 1.0;          /* seconds; default 0 = off */
+```
+
+A late action is then accepted if it is at most `reorder_window` seconds
+older than the newest action seen and keeps its distance from the accepted
+actions on both sides: the state remembers the `MC_RATE_HISTORY` (32)
+newest accepted times and replays the algorithm with the late action
+inserted. If it doesn't fit, it is rejected with `MC_REASON_RATE` and
+charged like an early action, so shuffling rapid fire on purpose doesn't
+hide it. It stays stale if it is later than the window, repeats a
+remembered time, or is older than all remembered times after some were
+forgotten. Actions that arrive in order get exactly the same results as
+without the window.
+
+- Whatever the arrival order, the accepted actions sorted by time conform
+  to GCRA(`min_interval`, `tolerance`): no order lets more actions through
+  than the rate allows. This is property-tested and checked by the fuzzer.
+- What a client can do with the window is fill gaps it left in the last
+  `reorder_window` seconds and send those actions late, all at once. It can
+  do the same without the window by stamping its actions late, so in
+  either mode reject action times that lag (or lead) the client's validated
+  clock by more than you allow.
+- Choose `reorder_window` to cover how late actions arrive on the
+  connections you support. In the simulator, 1 s cuts the honest shots
+  rejected on the poor profile from 10.8% to 1.0%, and rapid fire is
+  detected as fast or faster (see [Evaluation](#evaluation-synthetic-traces)).
+- The history makes `mc_rate_state` larger whether or not the window is
+  on: 336 bytes instead of 56 on 64-bit platforms. Server receive times
+  never go backwards, so the window has no effect when you time actions by
+  those.
+
 ## Evaluation (synthetic traces)
 
 `tools/mcsim` generates seeded player sessions, delivers their packets to the
@@ -275,49 +315,110 @@ exceeds `budget`, so short teleports are not guaranteed to be caught; 1 of
 ### `mc_rate` (600 RPM, budget 3, recovery 0.2/s)
 
 "client" times actions by the client's timestamp, "server" by the server
-receive time. In client mode, honest shots that arrive after a newer one
-are rejected as stale but not charged; that is most of the "honest shots
-rejected" column and grows with loss and jitter
-([#10](https://github.com/amandykovxd/movecheck/issues/10)).
+receive time, and "client + 1 s window" is client timing with
+`reorder_window = 1.0`. Without the window, every honest shot that arrives
+after a newer one is rejected as stale (not charged); in client mode those
+are all of the honest rejections. With a 1 s window the only ones left are
+shots that arrive more than 1 s behind a newer shot. Client timing, 20 ms
+tolerance:
+
+| profile | reorder window | honest FPR | honest shots rejected | fire 1.1x | fire 1.3x | fire 1.5x | fire 2x |
+|---|---|---|---|---|---|---|---|
+| LAN | off | 0 (<0.15%) | 0.001% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | 1 s | 0 (<0.15%) | 0.000% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| good | off | 0 (<0.15%) | 0.203% | 100.0%, 5.72 / 13.98 s | 100.0%, 2.46 / 6.31 s | 100.0%, 1.87 / 5.18 s | 100.0%, 1.58 / 4.53 s |
+| good | 1 s | 0 (<0.15%) | 0.000% | 100.0%, 5.67 / 13.75 s | 100.0%, 2.46 / 6.09 s | 100.0%, 1.87 / 5.16 s | 100.0%, 1.58 / 4.50 s |
+| typical | off | 0 (<0.15%) | 2.169% | 100.0%, 5.92 / 14.64 s | 100.0%, 2.55 / 6.23 s | 100.0%, 1.93 / 5.39 s | 100.0%, 1.84 / 4.55 s |
+| typical | 1 s | 0 (<0.15%) | 0.011% | 100.0%, 5.32 / 13.66 s | 100.0%, 2.49 / 5.95 s | 100.0%, 1.88 / 5.25 s | 100.0%, 1.82 / 4.44 s |
+| poor | off | 0 (<0.15%) | 10.811% | 100.0%, 9.26 / 22.42 s | 100.0%, 2.97 / 7.27 s | 100.0%, 2.41 / 6.05 s | 100.0%, 1.91 / 5.16 s |
+| poor | 1 s | 0 (<0.15%) | 1.028% | 100.0%, 5.45 / 12.95 s | 100.0%, 2.65 / 5.97 s | 100.0%, 2.18 / 5.54 s | 100.0%, 1.70 / 4.81 s |
+
+The window doesn't cost detection. Without it, rapid-fire shots that
+arrived late were rejected as stale for free; with it, the ones that don't
+fit are charged, so rapid fire is caught as fast or faster in every row of
+the full table. With a 50 ms tolerance on the poor profile, 1.1x rapid
+fire goes from 9.8% to 98.6% detected. Smaller windows leave more honest
+shots rejected: on the poor profile 0.25 s, 0.5 s and 2 s leave 6.5%, 3.5%
+and 0.15%.
 
 <details>
 <summary>Full table</summary>
 
-| profile | timing | tolerance | honest FPR | honest shots rejected | fire 1.1x | fire 1.3x | fire 1.5x | fire 2x |
-|---|---|---|---|---|---|---|---|---|
-| LAN | client | 20 ms | 0 (<0.15%) | 0.001% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
-| LAN | client | 50 ms | 0 (<0.15%) | 0.001% | 96.8%, 22.28 / 56.44 s | 100.0%, 3.62 / 9.00 s | 100.0%, 2.34 / 6.11 s | 100.0%, 1.51 / 4.78 s |
-| LAN | client | 100 ms | 0 (<0.15%) | 0.001% | 0% | 100.0%, 5.05 / 13.82 s | 100.0%, 3.03 / 7.47 s | 100.0%, 1.60 / 5.11 s |
-| LAN | server | 20 ms | 0 (<0.15%) | 0.021% | 100.0%, 5.71 / 13.41 s | 100.0%, 2.39 / 5.94 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
-| LAN | server | 50 ms | 0 (<0.15%) | 0.005% | 96.8%, 23.25 / 58.41 s | 100.0%, 3.62 / 9.00 s | 100.0%, 2.34 / 6.11 s | 100.0%, 1.51 / 4.78 s |
-| LAN | server | 100 ms | 0 (<0.15%) | 0.000% | 0% | 100.0%, 5.02 / 13.82 s | 100.0%, 3.00 / 7.47 s | 100.0%, 1.60 / 5.11 s |
-| good | client | 20 ms | 0 (<0.15%) | 0.203% | 100.0%, 5.72 / 13.98 s | 100.0%, 2.46 / 6.31 s | 100.0%, 1.87 / 5.18 s | 100.0%, 1.58 / 4.53 s |
-| good | client | 50 ms | 0 (<0.15%) | 0.203% | 96.4%, 24.75 / 58.47 s | 100.0%, 3.82 / 8.72 s | 100.0%, 2.62 / 6.89 s | 100.0%, 1.64 / 4.78 s |
-| good | client | 100 ms | 0 (<0.15%) | 0.203% | 0% | 100.0%, 5.41 / 13.08 s | 100.0%, 3.27 / 8.05 s | 100.0%, 1.76 / 4.99 s |
-| good | server | 20 ms | 0.30% | 0.713% | 100.0%, 5.28 / 11.97 s | 100.0%, 2.40 / 6.31 s | 100.0%, 1.85 / 5.18 s | 100.0%, 1.53 / 4.50 s |
-| good | server | 50 ms | 0.05% | 0.385% | 97.8%, 22.73 / 51.79 s | 100.0%, 3.75 / 8.80 s | 100.0%, 2.61 / 6.85 s | 100.0%, 1.64 / 4.77 s |
-| good | server | 100 ms | 0 (<0.15%) | 0.050% | 0% | 100.0%, 5.37 / 13.05 s | 100.0%, 3.26 / 8.01 s | 100.0%, 1.76 / 4.96 s |
-| typical | client | 20 ms | 0 (<0.15%) | 2.169% | 100.0%, 5.92 / 14.64 s | 100.0%, 2.55 / 6.23 s | 100.0%, 1.93 / 5.39 s | 100.0%, 1.84 / 4.55 s |
-| typical | client | 50 ms | 0 (<0.15%) | 2.169% | 85.4%, 31.30 / 66.99 s | 100.0%, 3.78 / 9.10 s | 100.0%, 2.67 / 6.32 s | 100.0%, 1.96 / 4.87 s |
-| typical | client | 100 ms | 0 (<0.15%) | 2.169% | 0% | 100.0%, 5.86 / 14.10 s | 100.0%, 3.37 / 7.93 s | 100.0%, 2.10 / 4.95 s |
-| typical | server | 20 ms | 91.95% | 5.753% | 100.0%, 2.35 / 8.56 s | 100.0%, 1.48 / 4.89 s | 100.0%, 1.36 / 4.60 s | 100.0%, 1.26 / 4.12 s |
-| typical | server | 50 ms | 28.05% | 2.693% | 100.0%, 11.21 / 32.53 s | 100.0%, 3.00 / 7.88 s | 100.0%, 2.14 / 6.01 s | 100.0%, 1.80 / 4.67 s |
-| typical | server | 100 ms | 3.00% | 1.072% | 44.6%, 36.79 / 78.53 s | 100.0%, 4.58 / 12.29 s | 100.0%, 2.91 / 7.28 s | 100.0%, 2.00 / 4.88 s |
-| poor | client | 20 ms | 0 (<0.15%) | 10.811% | 100.0%, 9.26 / 22.42 s | 100.0%, 2.97 / 7.27 s | 100.0%, 2.41 / 6.05 s | 100.0%, 1.91 / 5.16 s |
-| poor | client | 50 ms | 0 (<0.15%) | 10.811% | 9.8%, 43.20 / 89.56 s | 100.0%, 5.12 / 12.98 s | 100.0%, 3.48 / 8.08 s | 100.0%, 2.11 / 5.52 s |
-| poor | client | 100 ms | 0 (<0.15%) | 10.811% | 0% | 100.0%, 11.08 / 30.52 s | 100.0%, 4.79 / 11.64 s | 100.0%, 2.34 / 6.07 s |
-| poor | server | 20 ms | 100.00% | 20.484% | 100.0%, 0.76 / 3.70 s | 100.0%, 0.91 / 3.92 s | 100.0%, 0.96 / 4.06 s | 100.0%, 0.88 / 3.79 s |
-| poor | server | 50 ms | 100.00% | 11.399% | 100.0%, 0.99 / 4.86 s | 100.0%, 1.07 / 4.27 s | 100.0%, 1.09 / 4.17 s | 100.0%, 0.93 / 3.82 s |
-| poor | server | 100 ms | 91.80% | 5.842% | 99.8%, 4.83 / 37.21 s | 100.0%, 2.40 / 9.75 s | 100.0%, 2.16 / 6.61 s | 100.0%, 1.39 / 4.72 s |
+| profile | timing | tolerance | honest FPR | honest shots rejected | of which stale | fire 1.1x | fire 1.3x | fire 1.5x | fire 2x |
+|---|---|---|---|---|---|---|---|---|---|
+| LAN | client | 20 ms | 0 (<0.15%) | 0.001% | 0.001% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | client | 50 ms | 0 (<0.15%) | 0.001% | 0.001% | 96.8%, 22.28 / 56.44 s | 100.0%, 3.62 / 9.00 s | 100.0%, 2.34 / 6.11 s | 100.0%, 1.51 / 4.78 s |
+| LAN | client | 100 ms | 0 (<0.15%) | 0.001% | 0.001% | 0% | 100.0%, 5.05 / 13.82 s | 100.0%, 3.03 / 7.47 s | 100.0%, 1.60 / 5.11 s |
+| LAN | client + 1 s window | 20 ms | 0 (<0.15%) | 0.000% | 0.000% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | client + 1 s window | 50 ms | 0 (<0.15%) | 0.000% | 0.000% | 96.8%, 22.28 / 56.44 s | 100.0%, 3.62 / 9.00 s | 100.0%, 2.34 / 6.11 s | 100.0%, 1.51 / 4.78 s |
+| LAN | client + 1 s window | 100 ms | 0 (<0.15%) | 0.000% | 0.000% | 0% | 100.0%, 5.05 / 13.82 s | 100.0%, 3.03 / 7.47 s | 100.0%, 1.60 / 5.11 s |
+| LAN | server | 20 ms | 0 (<0.15%) | 0.021% | 0.000% | 100.0%, 5.71 / 13.41 s | 100.0%, 2.39 / 5.94 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | server | 50 ms | 0 (<0.15%) | 0.005% | 0.000% | 96.8%, 23.25 / 58.41 s | 100.0%, 3.62 / 9.00 s | 100.0%, 2.34 / 6.11 s | 100.0%, 1.51 / 4.78 s |
+| LAN | server | 100 ms | 0 (<0.15%) | 0.000% | 0.000% | 0% | 100.0%, 5.02 / 13.82 s | 100.0%, 3.00 / 7.47 s | 100.0%, 1.60 / 5.11 s |
+| good | client | 20 ms | 0 (<0.15%) | 0.203% | 0.203% | 100.0%, 5.72 / 13.98 s | 100.0%, 2.46 / 6.31 s | 100.0%, 1.87 / 5.18 s | 100.0%, 1.58 / 4.53 s |
+| good | client | 50 ms | 0 (<0.15%) | 0.203% | 0.203% | 96.4%, 24.75 / 58.47 s | 100.0%, 3.82 / 8.72 s | 100.0%, 2.62 / 6.89 s | 100.0%, 1.64 / 4.78 s |
+| good | client | 100 ms | 0 (<0.15%) | 0.203% | 0.203% | 0% | 100.0%, 5.41 / 13.08 s | 100.0%, 3.27 / 8.05 s | 100.0%, 1.76 / 4.99 s |
+| good | client + 1 s window | 20 ms | 0 (<0.15%) | 0.000% | 0.000% | 100.0%, 5.67 / 13.75 s | 100.0%, 2.46 / 6.09 s | 100.0%, 1.87 / 5.16 s | 100.0%, 1.58 / 4.50 s |
+| good | client + 1 s window | 50 ms | 0 (<0.15%) | 0.000% | 0.000% | 96.6%, 24.18 / 57.56 s | 100.0%, 3.79 / 8.72 s | 100.0%, 2.62 / 6.89 s | 100.0%, 1.64 / 4.77 s |
+| good | client + 1 s window | 100 ms | 0 (<0.15%) | 0.000% | 0.000% | 0% | 100.0%, 5.39 / 13.08 s | 100.0%, 3.26 / 8.01 s | 100.0%, 1.76 / 4.93 s |
+| good | server | 20 ms | 0.30% | 0.713% | 0.000% | 100.0%, 5.28 / 11.97 s | 100.0%, 2.40 / 6.31 s | 100.0%, 1.85 / 5.18 s | 100.0%, 1.53 / 4.50 s |
+| good | server | 50 ms | 0.05% | 0.385% | 0.000% | 97.8%, 22.73 / 51.79 s | 100.0%, 3.75 / 8.80 s | 100.0%, 2.61 / 6.85 s | 100.0%, 1.64 / 4.77 s |
+| good | server | 100 ms | 0 (<0.15%) | 0.050% | 0.000% | 0% | 100.0%, 5.37 / 13.05 s | 100.0%, 3.26 / 8.01 s | 100.0%, 1.76 / 4.96 s |
+| typical | client | 20 ms | 0 (<0.15%) | 2.169% | 2.169% | 100.0%, 5.92 / 14.64 s | 100.0%, 2.55 / 6.23 s | 100.0%, 1.93 / 5.39 s | 100.0%, 1.84 / 4.55 s |
+| typical | client | 50 ms | 0 (<0.15%) | 2.169% | 2.169% | 85.4%, 31.30 / 66.99 s | 100.0%, 3.78 / 9.10 s | 100.0%, 2.67 / 6.32 s | 100.0%, 1.96 / 4.87 s |
+| typical | client | 100 ms | 0 (<0.15%) | 2.169% | 2.169% | 0% | 100.0%, 5.86 / 14.10 s | 100.0%, 3.37 / 7.93 s | 100.0%, 2.10 / 4.95 s |
+| typical | client + 1 s window | 20 ms | 0 (<0.15%) | 0.011% | 0.011% | 100.0%, 5.32 / 13.66 s | 100.0%, 2.49 / 5.95 s | 100.0%, 1.88 / 5.25 s | 100.0%, 1.82 / 4.44 s |
+| typical | client + 1 s window | 50 ms | 0 (<0.15%) | 0.011% | 0.011% | 97.8%, 23.59 / 56.41 s | 100.0%, 3.55 / 8.47 s | 100.0%, 2.54 / 6.27 s | 100.0%, 1.92 / 4.76 s |
+| typical | client + 1 s window | 100 ms | 0 (<0.15%) | 0.011% | 0.011% | 0% | 100.0%, 5.01 / 12.29 s | 100.0%, 3.08 / 7.31 s | 100.0%, 2.04 / 4.92 s |
+| typical | server | 20 ms | 91.95% | 5.753% | 0.000% | 100.0%, 2.35 / 8.56 s | 100.0%, 1.48 / 4.89 s | 100.0%, 1.36 / 4.60 s | 100.0%, 1.26 / 4.12 s |
+| typical | server | 50 ms | 28.05% | 2.693% | 0.000% | 100.0%, 11.21 / 32.53 s | 100.0%, 3.00 / 7.88 s | 100.0%, 2.14 / 6.01 s | 100.0%, 1.80 / 4.67 s |
+| typical | server | 100 ms | 3.00% | 1.072% | 0.000% | 44.6%, 36.79 / 78.53 s | 100.0%, 4.58 / 12.29 s | 100.0%, 2.91 / 7.28 s | 100.0%, 2.00 / 4.88 s |
+| poor | client | 20 ms | 0 (<0.15%) | 10.811% | 10.811% | 100.0%, 9.26 / 22.42 s | 100.0%, 2.97 / 7.27 s | 100.0%, 2.41 / 6.05 s | 100.0%, 1.91 / 5.16 s |
+| poor | client | 50 ms | 0 (<0.15%) | 10.811% | 10.811% | 9.8%, 43.20 / 89.56 s | 100.0%, 5.12 / 12.98 s | 100.0%, 3.48 / 8.08 s | 100.0%, 2.11 / 5.52 s |
+| poor | client | 100 ms | 0 (<0.15%) | 10.811% | 10.811% | 0% | 100.0%, 11.08 / 30.52 s | 100.0%, 4.79 / 11.64 s | 100.0%, 2.34 / 6.07 s |
+| poor | client + 1 s window | 20 ms | 0 (<0.15%) | 1.028% | 1.028% | 100.0%, 5.45 / 12.95 s | 100.0%, 2.65 / 5.97 s | 100.0%, 2.18 / 5.54 s | 100.0%, 1.70 / 4.81 s |
+| poor | client + 1 s window | 50 ms | 0 (<0.15%) | 1.028% | 1.028% | 98.6%, 22.25 / 60.25 s | 100.0%, 3.69 / 8.75 s | 100.0%, 2.84 / 6.32 s | 100.0%, 1.86 / 4.96 s |
+| poor | client + 1 s window | 100 ms | 0 (<0.15%) | 1.028% | 1.028% | 0% | 100.0%, 5.34 / 13.16 s | 100.0%, 3.49 / 8.07 s | 100.0%, 2.01 / 5.16 s |
+| poor | server | 20 ms | 100.00% | 20.484% | 0.000% | 100.0%, 0.76 / 3.70 s | 100.0%, 0.91 / 3.92 s | 100.0%, 0.96 / 4.06 s | 100.0%, 0.88 / 3.79 s |
+| poor | server | 50 ms | 100.00% | 11.399% | 0.000% | 100.0%, 0.99 / 4.86 s | 100.0%, 1.07 / 4.27 s | 100.0%, 1.09 / 4.17 s | 100.0%, 0.93 / 3.82 s |
+| poor | server | 100 ms | 91.80% | 5.842% | 0.000% | 99.8%, 4.83 / 37.21 s | 100.0%, 2.40 / 9.75 s | 100.0%, 2.16 / 6.61 s | 100.0%, 1.39 / 4.72 s |
+
+</details>
+
+<details>
+<summary>Window sizes (client timing, 20 ms tolerance)</summary>
+
+| profile | reorder window | honest FPR | honest shots rejected | fire 1.1x | fire 1.3x | fire 1.5x | fire 2x |
+|---|---|---|---|---|---|---|---|
+| LAN | off | 0 (<0.15%) | 0.001% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | 0.25 s | 0 (<0.15%) | 0.000% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | 0.5 s | 0 (<0.15%) | 0.000% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | 1 s | 0 (<0.15%) | 0.000% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| LAN | 2 s | 0 (<0.15%) | 0.000% | 100.0%, 5.74 / 13.52 s | 100.0%, 2.39 / 5.98 s | 100.0%, 1.69 / 4.82 s | 100.0%, 1.44 / 4.51 s |
+| good | off | 0 (<0.15%) | 0.203% | 100.0%, 5.72 / 13.98 s | 100.0%, 2.46 / 6.31 s | 100.0%, 1.87 / 5.18 s | 100.0%, 1.58 / 4.53 s |
+| good | 0.25 s | 0 (<0.15%) | 0.018% | 100.0%, 5.69 / 13.75 s | 100.0%, 2.46 / 6.12 s | 100.0%, 1.87 / 5.16 s | 100.0%, 1.58 / 4.50 s |
+| good | 0.5 s | 0 (<0.15%) | 0.002% | 100.0%, 5.69 / 13.75 s | 100.0%, 2.46 / 6.09 s | 100.0%, 1.87 / 5.16 s | 100.0%, 1.58 / 4.50 s |
+| good | 1 s | 0 (<0.15%) | 0.000% | 100.0%, 5.67 / 13.75 s | 100.0%, 2.46 / 6.09 s | 100.0%, 1.87 / 5.16 s | 100.0%, 1.58 / 4.50 s |
+| good | 2 s | 0 (<0.15%) | 0.000% | 100.0%, 5.67 / 13.75 s | 100.0%, 2.46 / 6.09 s | 100.0%, 1.87 / 5.16 s | 100.0%, 1.58 / 4.50 s |
+| typical | off | 0 (<0.15%) | 2.169% | 100.0%, 5.92 / 14.64 s | 100.0%, 2.55 / 6.23 s | 100.0%, 1.93 / 5.39 s | 100.0%, 1.84 / 4.55 s |
+| typical | 0.25 s | 0 (<0.15%) | 0.600% | 100.0%, 5.48 / 14.16 s | 100.0%, 2.49 / 5.96 s | 100.0%, 1.89 / 5.25 s | 100.0%, 1.83 / 4.45 s |
+| typical | 0.5 s | 0 (<0.15%) | 0.184% | 100.0%, 5.35 / 13.90 s | 100.0%, 2.49 / 5.95 s | 100.0%, 1.88 / 5.25 s | 100.0%, 1.82 / 4.44 s |
+| typical | 1 s | 0 (<0.15%) | 0.011% | 100.0%, 5.32 / 13.66 s | 100.0%, 2.49 / 5.95 s | 100.0%, 1.88 / 5.25 s | 100.0%, 1.82 / 4.44 s |
+| typical | 2 s | 0 (<0.15%) | 0.000% | 100.0%, 5.32 / 13.66 s | 100.0%, 2.49 / 5.95 s | 100.0%, 1.88 / 5.25 s | 100.0%, 1.82 / 4.44 s |
+| poor | off | 0 (<0.15%) | 10.811% | 100.0%, 9.26 / 22.42 s | 100.0%, 2.97 / 7.27 s | 100.0%, 2.41 / 6.05 s | 100.0%, 1.91 / 5.16 s |
+| poor | 0.25 s | 0 (<0.15%) | 6.485% | 100.0%, 7.43 / 17.62 s | 100.0%, 2.75 / 6.02 s | 100.0%, 2.22 / 5.67 s | 100.0%, 1.75 / 4.86 s |
+| poor | 0.5 s | 0 (<0.15%) | 3.486% | 100.0%, 5.75 / 13.22 s | 100.0%, 2.65 / 6.01 s | 100.0%, 2.18 / 5.54 s | 100.0%, 1.70 / 4.81 s |
+| poor | 1 s | 0 (<0.15%) | 1.028% | 100.0%, 5.45 / 12.95 s | 100.0%, 2.65 / 5.97 s | 100.0%, 2.18 / 5.54 s | 100.0%, 1.70 / 4.81 s |
+| poor | 2 s | 0 (<0.15%) | 0.149% | 100.0%, 5.28 / 12.82 s | 100.0%, 2.65 / 5.97 s | 100.0%, 2.18 / 5.54 s | 100.0%, 1.70 / 4.81 s |
 
 </details>
 
 In client mode the tolerance only has to cover timestamp noise, so honest
-FPR is 0 on every profile; 20 ms catches 1.1x rapid fire, 100 ms does not.
-Server-receive timing needs a tolerance above the jitter and spikes of the
-connection: with 20-50 ms it flags most honest players on the typical and
-poor profiles, and in those rows the detection numbers are inflated by the
-same false alarms.
+FPR is 0 on every profile, with or without the window; 20 ms catches 1.1x
+rapid fire, 100 ms does not. Server-receive timing needs a tolerance above
+the jitter and spikes of the connection: with 20-50 ms it flags most honest
+players on the typical and poor profiles, and in those rows the detection
+numbers are inflated by the same false alarms.
 
 ## Guarantees
 
@@ -366,14 +467,18 @@ There are no install rules yet ([#5](https://github.com/amandykovxd/movecheck/is
   unless you model them as states, `extra_allowance` or hooks. Sustained
   clock speedhacks with legal per-tick movement are not caught by `mc_move`;
   run `mc_clock` too.
-- `mc_rate` in client-timestamp mode rejects honest actions that arrive
-  reordered ([#10](https://github.com/amandykovxd/movecheck/issues/10)).
+- `mc_rate` with client timestamps rejects honest actions that arrive after
+  newer ones unless `reorder_window` is set. Even with it, an action more
+  than `reorder_window` older than the newest one seen, or older than the 32
+  newest accepted actions after the state has forgotten some, is still
+  rejected (as stale, without debt).
 - No real-traffic evaluation yet. The numbers in
   [Evaluation](#evaluation-synthetic-traces) come from synthetic traces.
 
 ## Status and roadmap
 
-Done: `mc_clock` (with `mc_clock_resync`), `mc_move`, `mc_rate`; unit and property tests; fuzzing;
+Done: `mc_clock` (with `mc_clock_resync`), `mc_move`, `mc_rate` (with a
+reorder window for client timestamps); unit and property tests; fuzzing;
 sanitizers; determinism test; CI on Linux/macOS/Windows; `mcsim`
 evaluation simulator.
 
@@ -384,7 +489,7 @@ Not done yet (contributions welcome; *good first issue* ones are small):
 - [#6](https://github.com/amandykovxd/movecheck/issues/6) examples (quickstart, minimal UDP server)
 - [#8](https://github.com/amandykovxd/movecheck/issues/8) design document with full derivations
 - [#9](https://github.com/amandykovxd/movecheck/issues/9) Godot / Unreal integration snippets
-- [#10](https://github.com/amandykovxd/movecheck/issues/10), [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13), [#14](https://github.com/amandykovxd/movecheck/issues/14): reorder window for `mc_rate`, fuzz corpus, single-header build, state serialization
+- [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13), [#14](https://github.com/amandykovxd/movecheck/issues/14): fuzz corpus, single-header build, state serialization
 
 ## License
 
