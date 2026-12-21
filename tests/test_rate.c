@@ -270,6 +270,27 @@ static void test_reorder_accepts_late_action(void)
     CHECK(r.reasons == MC_REASON_STALE && st.reordered == 0);
 }
 
+static void test_reorder_before_first_action(void)
+{
+    /* Until the history forgets anything, a late action may also be older
+       than every action seen so far, e.g. the first two shots swapped. */
+    mc_rate_config c;
+    mc_rate_state st;
+    mc_result r;
+    window_config(&c, 0.5);
+    mc_rate_init(&st, &c);
+    mc_rate_update(&st, &c, 1.1, &r);
+    mc_rate_update(&st, &c, 1.0, &r);
+    CHECK(r.reasons == 0 && st.reordered == 1);
+    CHECK_NEAR(st.tat, 1.2, 1e-12);
+    mc_rate_update(&st, &c, 1.05, &r);
+    CHECK(r.reasons == MC_REASON_RATE);
+    mc_rate_update(&st, &c, 0.9, &r);
+    CHECK(r.reasons == 0 && st.reordered == 2);
+    mc_rate_update(&st, &c, 0.95, &r);
+    CHECK(r.reasons == MC_REASON_RATE);
+}
+
 static void test_reorder_checks_both_neighbours(void)
 {
     mc_rate_config c;
@@ -329,6 +350,27 @@ static void test_reorder_history_limit(void)
     mc_rate_update(&st, &c, 0.3, &r); /* the gap after 0.2, still remembered */
     CHECK(r.reasons == 0);
     CHECK(st.recent_count == MC_RATE_HISTORY && st.recent[0] == 0.3);
+}
+
+static void test_reorder_full_history_oldest(void)
+{
+    /* With exactly MC_RATE_HISTORY actions accepted, a late action older
+       than all of them is still checked; it is accepted and forgotten at
+       once, and from then on the history no longer reaches back that far. */
+    mc_rate_config c;
+    mc_rate_state st;
+    mc_result r;
+    int i;
+    window_config(&c, 100.0);
+    mc_rate_init(&st, &c);
+    for (i = 0; i < MC_RATE_HISTORY; i++) mc_rate_update(&st, &c, 1.0 + 0.2 * i, &r);
+    CHECK(st.recent_count == MC_RATE_HISTORY && st.rejected == 0);
+    mc_rate_update(&st, &c, 0.8, &r);
+    CHECK(r.reasons == 0 && st.reordered == 1);
+    CHECK(st.recent[0] == 1.0 && st.recent_count == MC_RATE_HISTORY);
+    CHECK_NEAR(st.recent_tat, 0.9, 1e-12);
+    mc_rate_update(&st, &c, 0.9, &r); /* would fit, but 0.8 is only a summary now */
+    CHECK(r.reasons == MC_REASON_STALE);
 }
 
 static void test_reorder_duplicates(void)
@@ -424,8 +466,9 @@ static void test_property_window_in_order_identical(void)
 
 /* Property: honest actions delivered out of order are all accepted as long
    as each one arrives at most reorder_window late and fewer than
-   MC_RATE_HISTORY newer ones overtake it. Honest means an ideal schedule
-   no faster than min_interval plus timestamp noise within the tolerance. */
+   MC_RATE_HISTORY newer ones overtake it, the first one included. Honest
+   means an ideal schedule no faster than min_interval plus timestamp noise
+   within the tolerance. */
 static void test_property_window_reordered_honest(void)
 {
     static delivery d[3000];
@@ -455,8 +498,7 @@ static void test_property_window_reordered_honest(void)
                 if (mc_prng_unit(&rng) < 0.2) ideal += mc_prng_range(&rng, 0.0, 2.0 * c.min_interval);
             }
             d[i].stamp = ideal + 0.9 * c.tolerance * mc_prng_unit(&rng);
-            /* the first action arrives first: nothing older to check against */
-            d[i].arrival = i == 0 ? d[i].stamp : d[i].stamp + late * mc_prng_unit(&rng);
+            d[i].arrival = d[i].stamp + late * mc_prng_unit(&rng);
             d[i].index = i;
         }
         qsort(d, (size_t)n, sizeof d[0], by_arrival);
@@ -606,9 +648,11 @@ int main(void)
     RUN(test_property_server_time_jitter);
     RUN(test_stale_and_invalid);
     RUN(test_reorder_accepts_late_action);
+    RUN(test_reorder_before_first_action);
     RUN(test_reorder_checks_both_neighbours);
     RUN(test_reorder_window_limit);
     RUN(test_reorder_history_limit);
+    RUN(test_reorder_full_history_oldest);
     RUN(test_reorder_duplicates);
     RUN(test_reorder_window_toggled);
     RUN(test_property_window_in_order_identical);

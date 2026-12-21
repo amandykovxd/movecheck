@@ -8,13 +8,19 @@
  * algorithm had before the oldest of them (recent_tat). Replaying the
  * algorithm from recent_tat over recent[] reproduces tat exactly, so an
  * action that arrives late can be checked by replaying with it inserted.
- * Everything older than recent[0] is summarized by recent_tat, and actions
- * older than recent[0] are never inserted, so the check is exact: an action
- * is accepted only if all accepted actions, sorted by time, conform.
+ * Everything older than recent[0] is summarized by recent_tat, and nothing
+ * is inserted before recent[0] once an older entry has been forgotten, so
+ * the check is exact: an action is accepted only if all accepted actions,
+ * sorted by time, conform.
  */
 #include "mc_internal.h"
 
+#include <float.h>
 #include <string.h>
+
+/* recent_tat while recent[] still holds every accepted action. It puts no
+   constraint on what follows: max(t, -DBL_MAX) == t and t >= -DBL_MAX - tol. */
+#define NOTHING_FORGOTTEN (-DBL_MAX)
 
 void mc_rate_config_default(mc_rate_config *cfg)
 {
@@ -75,20 +81,22 @@ static void rate_charge(mc_rate_state *st, const mc_rate_config *cfg)
     st->debt = mc_min(st->debt + 1.0, 2.0 * cfg->budget);
 }
 
-/* Remembers an accepted action at index pos of recent[] (0 < pos when the
-   history is full). A full history drops its oldest entry and folds it
-   into recent_tat. */
+/* Remembers an accepted action at index pos of recent[]. A full history
+   forgets its oldest entry, which may be t itself, by folding it into
+   recent_tat. */
 static void recent_insert(mc_rate_state *st, const mc_rate_config *cfg, uint32_t pos, double t)
 {
     uint32_t n = st->recent_count;
-    if (n == MC_RATE_HISTORY) {
-        st->recent_tat = mc_max(st->recent[0], st->recent_tat) + cfg->min_interval;
-        memmove(&st->recent[0], &st->recent[1], (pos - 1) * sizeof st->recent[0]);
-        st->recent[pos - 1] = t;
-    } else {
+    if (n < MC_RATE_HISTORY) {
         memmove(&st->recent[pos + 1], &st->recent[pos], (n - pos) * sizeof st->recent[0]);
         st->recent[pos] = t;
         st->recent_count = n + 1;
+    } else if (pos == 0) {
+        st->recent_tat = mc_max(t, st->recent_tat) + cfg->min_interval;
+    } else {
+        st->recent_tat = mc_max(st->recent[0], st->recent_tat) + cfg->min_interval;
+        memmove(&st->recent[0], &st->recent[1], (pos - 1) * sizeof st->recent[0]);
+        st->recent[pos - 1] = t;
     }
 }
 
@@ -101,15 +109,15 @@ static mc_verdict rate_reordered(mc_rate_state *st, const mc_rate_config *cfg, d
     double tat;
 
     /* Stale, as without the window (rejected, no debt): beyond the window,
-       not newer than every remembered action (the history before recent[0]
-       is only a summary), or a repeat of a remembered time. */
-    if (n == 0 || t < st->last_time - cfg->reorder_window || !(t > st->recent[0])) {
+       a repeat of a remembered time, or older than every remembered action
+       once an older one has been forgotten (only a summary of it is left). */
+    if (n == 0 || t < st->last_time - cfg->reorder_window) {
         st->rejected++;
         return rate_emit(st, cfg, MC_REASON_STALE, out);
     }
-    pos = 1;
+    pos = 0;
     while (pos < n && st->recent[pos] < t) pos++;
-    if (pos < n && st->recent[pos] == t) {
+    if ((pos < n && st->recent[pos] == t) || (pos == 0 && st->recent_tat != NOTHING_FORGOTTEN)) {
         st->rejected++;
         return rate_emit(st, cfg, MC_REASON_STALE, out);
     }
@@ -157,7 +165,7 @@ mc_verdict mc_rate_update(mc_rate_state *st, const mc_rate_config *cfg,
         st->last_time = t;
         if (cfg->reorder_window > 0.0) {
             st->recent[0] = t;
-            st->recent_tat = t;
+            st->recent_tat = NOTHING_FORGOTTEN;
             st->recent_count = 1;
         }
         return mc_emit(out, MC_VERDICT_OK, 0, 0.0);

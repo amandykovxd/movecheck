@@ -131,7 +131,8 @@ static void fuzz_rate(rate_pair *p, double t)
     vw = mc_rate_update(&p->window, &p->wcfg, t, &resw);
     check_result(&resw, vw);
     check_rate_window(&p->window, &p->wcfg);
-    if (resw.reasons == 0) require(rate_window_has(&p->window, t));
+    /* an accepted action is remembered, unless a full history forgot it at once */
+    if (resw.reasons == 0) require(rate_window_has(&p->window, t) || t < p->window.recent[0]);
     if (p->in_order) { /* in time order the window changes nothing */
         require(resw.verdict == res.verdict && resw.reasons == res.reasons &&
                 resw.score == res.score);

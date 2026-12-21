@@ -294,8 +294,9 @@ double mc_move_score(const mc_move_state *st, const mc_move_config *cfg);
  * loss, retransmission, jitter or a lag spike (server receive times never
  * go backwards, so the window has no effect on them). With the window, a
  * reordered action is checked if it is at most reorder_window seconds older
- * than the newest action seen and newer than the oldest of the last
- * MC_RATE_HISTORY accepted actions. It is accepted if the accepted actions,
+ * than the newest action seen and, once more than MC_RATE_HISTORY actions
+ * have been accepted, newer than the oldest of the last MC_RATE_HISTORY
+ * (older ones are only summarized). It is accepted if the accepted actions,
  * sorted by time and including it, still conform to the rule above;
  * otherwise it is rejected with MC_REASON_RATE and charged like any other
  * nonconforming action. Older actions, and exact repeats of a remembered
@@ -336,7 +337,7 @@ typedef struct mc_rate_state {
     uint64_t invalid;
     uint64_t reordered; /* accepted although older than an action already seen */
     /* Reorder window only: the latest accepted action times, ascending, and
-       tat as it was before recent[0]. */
+       tat as it was before recent[0] (-DBL_MAX while none was forgotten). */
     double recent[MC_RATE_HISTORY];
     double recent_tat;
     uint32_t recent_count;
