@@ -287,7 +287,32 @@ double mc_move_score(const mc_move_state *st, const mc_move_config *cfg);
  * conforms if t >= tat - tolerance, after which tat = max(t, tat) + min_interval.
  * Nonconforming actions do not advance tat, add 1 to debt, and should be
  * rejected by the game. Use one state per (player, weapon/action).
+ *
+ * Actions are fed in arrival order. One older than an action already seen
+ * is rejected as MC_REASON_STALE without debt, unless reorder_window > 0.
+ * That is meant for client timestamps, which arrive out of order after
+ * loss, retransmission, jitter or a lag spike (server receive times never
+ * go backwards, so the window has no effect on them). With the window, a
+ * reordered action is checked if it is at most reorder_window seconds older
+ * than the newest action seen and newer than the oldest of the last
+ * MC_RATE_HISTORY accepted actions. It is accepted if the accepted actions,
+ * sorted by time and including it, still conform to the rule above;
+ * otherwise it is rejected with MC_REASON_RATE and charged like any other
+ * nonconforming action. Older actions, and exact repeats of a remembered
+ * time, are still STALE. Actions that arrive in time order get exactly the
+ * same results with or without the window.
+ *
+ * In every case the accepted actions sorted by time conform to
+ * GCRA(min_interval, tolerance), so no arrival order lets more actions
+ * through than the rate allows. What the window adds is that a client can
+ * fill gaps it left in the last reorder_window seconds, which it could also
+ * do without the window by stamping its actions late. Either way, bound how
+ * far an action time may lag (or lead) the client's validated clock
+ * (mc_clock) before calling.
  */
+
+/* Accepted actions an mc_rate_state remembers for the reorder window. */
+#define MC_RATE_HISTORY 32
 
 typedef struct mc_rate_config {
     double min_interval;    /* s between actions, e.g. 60.0 / rpm. Default 0.1 */
@@ -296,6 +321,8 @@ typedef struct mc_rate_config {
     double budget_recovery; /* debt forgiven per second. Default 0.2 */
     double suspect_score;   /* Default 0.5 */
     double max_time;        /* Default 1e9 */
+    double reorder_window;  /* s an action may arrive after newer ones and still
+                               be checked; 0 rejects it as stale. Default 0 */
 } mc_rate_config;
 
 typedef struct mc_rate_state {
@@ -307,6 +334,12 @@ typedef struct mc_rate_state {
     uint64_t events;
     uint64_t rejected;
     uint64_t invalid;
+    uint64_t reordered; /* accepted although older than an action already seen */
+    /* Reorder window only: the latest accepted action times, ascending, and
+       tat as it was before recent[0]. */
+    double recent[MC_RATE_HISTORY];
+    double recent_tat;
+    uint32_t recent_count;
 } mc_rate_state;
 
 /* Reject the action if any of these bits is set in mc_result.reasons. */
