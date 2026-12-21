@@ -2,9 +2,12 @@
  *
  * Cross-platform determinism check: drives all three checkers with a fixed
  * pseudo-random trace (generated with integer PRNG + basic arithmetic only)
- * and hashes every output bit pattern. The expected hash was recorded on
- * macOS arm64 (Apple clang); CI verifies it on Linux x86-64 (gcc, clang),
- * macOS and Windows (MSVC). Built with -ffp-contract=off on GCC/Clang.
+ * and hashes every output bit pattern. A second trace runs mc_rate with the
+ * reorder window on and is hashed separately, so EXPECTED_HASH still shows
+ * that the default behaviour is unchanged. The expected hashes were
+ * recorded on macOS arm64 (Apple clang); CI verifies them on Linux x86-64
+ * (gcc, clang), macOS and Windows (MSVC). Built with -ffp-contract=off on
+ * GCC/Clang.
  */
 #include "movecheck/movecheck.h"
 #include "mc_test.h"
@@ -13,6 +16,7 @@
 #include <string.h>
 
 #define EXPECTED_HASH 0xe1b526cc8fc8a732ull
+#define EXPECTED_REORDER_HASH 0x7c8e3c4501e9de7cull
 
 static uint64_t g_hash = 0xcbf29ce484222325ull;
 
@@ -38,6 +42,62 @@ static double flat_ground(void *user, const double pos[3])
 {
     (void)user;
     return pos[2];
+}
+
+static void mix_double(double d)
+{
+    uint64_t b;
+    memcpy(&b, &d, sizeof b);
+    mix_u64(b);
+}
+
+/* mc_rate with the reorder window: shots (legal cadence with noise, pauses,
+   a rapid-fire phase) go through a 4-slot buffer that delivers a random
+   one, so some arrive late, some beyond the window, and the history
+   overflows many times. */
+static void reorder_trace(void)
+{
+    mc_prng rng;
+    mc_rate_config rc;
+    mc_rate_state rs;
+    double pending[4], shot = 100.0;
+    int n_pending = 0, i;
+    uint32_t k;
+
+    g_hash = 0xcbf29ce484222325ull;
+    mc_prng_seed(&rng, 20261221u);
+    mc_rate_config_default(&rc);
+    rc.reorder_window = 0.5;
+    mc_rate_init(&rs, &rc);
+    for (i = 0; i < 20000 || n_pending > 0; i++) {
+        mc_result r;
+        if (i < 20000) {
+            shot += ((i > 8000 && i < 9000) ? 0.06 : 0.1) + 0.01 * mc_prng_unit(&rng);
+            if (mc_prng_unit(&rng) < 0.05) shot += mc_prng_unit(&rng); /* pause */
+            pending[n_pending++] = shot;
+            if (n_pending < 4 && mc_prng_unit(&rng) < 0.7) continue;
+        }
+        k = (uint32_t)(mc_prng_next(&rng) % (uint64_t)n_pending);
+        mc_rate_update(&rs, &rc, pending[k], &r);
+        pending[k] = pending[--n_pending];
+        mix_result(&r);
+    }
+    mix_double(rs.tat);
+    mix_double(rs.debt);
+    mix_double(rs.recent_tat);
+    for (k = 0; k < rs.recent_count; k++) mix_double(rs.recent[k]);
+    mix_u64(rs.recent_count);
+    mix_u64(rs.reordered);
+    mix_u64(rs.rejected);
+    printf("reorder window hash: 0x%016llx\n", (unsigned long long)g_hash);
+    printf("counters: events=%llu reordered=%llu rejected=%llu\n",
+           (unsigned long long)rs.events, (unsigned long long)rs.reordered,
+           (unsigned long long)rs.rejected);
+    CHECK(rs.reordered > 0);
+    CHECK(rs.reasons_seen & MC_REASON_RATE);
+    CHECK(rs.reasons_seen & MC_REASON_STALE);
+    CHECK(rs.recent_count == MC_RATE_HISTORY);
+    CHECK(g_hash == EXPECTED_REORDER_HASH);
 }
 
 int main(void)
@@ -117,6 +177,7 @@ int main(void)
     CHECK(rs.rejected > 0);
     CHECK(cs.reasons_seen & MC_REASON_CLOCK_AHEAD);
     CHECK(g_hash == EXPECTED_HASH);
-    mc_test_cases = 1;
+    reorder_trace();
+    mc_test_cases = 2;
     TEST_MAIN_END();
 }

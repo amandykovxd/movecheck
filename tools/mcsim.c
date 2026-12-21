@@ -319,7 +319,16 @@ static const double g_caps[] = {0.25, 0.5, 1.0};
 #define N_CAPS 3
 static const double g_rate_tols[] = {0.02, 0.05, 0.1};
 #define N_TOLS 3
-#define N_RATE (2 * N_TOLS) /* [mode][tol], mode 0 = client time, 1 = server time */
+/* mc_rate timing modes, each run with every tolerance: client timestamps
+   without and with a reorder window, and server receive time. */
+enum { RATE_CLIENT, RATE_CLIENT_WINDOW, RATE_SERVER, N_RATE_MODES };
+#define REORDER_WINDOW 1.0
+/* Reorder window sweep: client timestamps, first tolerance. */
+static const double g_windows[] = {0.25, 0.5, 1.0, 2.0};
+#define N_WINDOWS 4
+/* Index k < N_RATE_MODES * N_TOLS is [mode][tol]; the sweep follows. */
+#define N_RATE (N_RATE_MODES * N_TOLS + N_WINDOWS)
+#define RATE_SWEEP0 (N_RATE_MODES * N_TOLS)
 
 static double flat_ground(void *user, const double pos[3])
 {
@@ -333,7 +342,7 @@ typedef struct run_out {
     double clock_any[N_CAPS], clock_post[N_CAPS];
     double move_any, move_post;
     double rate_any[N_RATE], rate_post[N_RATE];
-    long shots, shots_rejected[N_RATE];
+    long shots, shots_rejected[N_RATE], shots_stale[N_RATE];
 } run_out;
 
 static void note(double *any, double *post, mc_verdict v, const event *e, double onset)
@@ -368,7 +377,13 @@ static void run_checkers(const trace *t, run_out *o)
     for (k = 0; k < N_RATE; k++) {
         mc_rate_config_default(&rc[k]);
         rc[k].min_interval = FIRE_INTERVAL;
-        rc[k].tolerance = g_rate_tols[k % N_TOLS];
+        if (k < RATE_SWEEP0) {
+            rc[k].tolerance = g_rate_tols[k % N_TOLS];
+            if (k / N_TOLS == RATE_CLIENT_WINDOW) rc[k].reorder_window = REORDER_WINDOW;
+        } else {
+            rc[k].tolerance = g_rate_tols[0];
+            rc[k].reorder_window = g_windows[k - RATE_SWEEP0];
+        }
         mc_rate_init(&rs[k], &rc[k]);
         o->rate_any[k] = o->rate_post[k] = -1.0;
     }
@@ -391,9 +406,10 @@ static void run_checkers(const trace *t, run_out *o)
         } else {
             o->shots++;
             for (k = 0; k < N_RATE; k++) {
-                double when = k < N_TOLS ? e->client_time : e->arrive;
-                mc_rate_update(&rs[k], &rc[k], when, &r);
+                const int server = k < RATE_SWEEP0 && k / N_TOLS == RATE_SERVER;
+                mc_rate_update(&rs[k], &rc[k], server ? e->arrive : e->client_time, &r);
                 if (r.reasons & MC_RATE_REJECT_MASK) o->shots_rejected[k]++;
+                if (r.reasons & MC_REASON_STALE) o->shots_stale[k]++;
                 note(&o->rate_any[k], &o->rate_post[k], r.verdict, e, t->onset);
             }
         }
@@ -453,7 +469,7 @@ static void add_detect(detect_stat *d, double post, double onset)
 typedef struct honest_stat {
     long n;
     long clock_fp[N_CAPS], move_fp, rate_fp[N_RATE];
-    long shots, shots_rejected[N_RATE];
+    long shots, shots_rejected[N_RATE], shots_stale[N_RATE];
 } honest_stat;
 
 static void usage(void)
@@ -503,6 +519,7 @@ int main(int argc, char **argv)
             for (k = 0; k < N_RATE; k++) {
                 hs[p].rate_fp[k] += o.rate_any[k] >= 0.0;
                 hs[p].shots_rejected[k] += o.shots_rejected[k];
+                hs[p].shots_stale[k] += o.shots_stale[k];
             }
         }
         for (c = 0; c < N_CHEATS; c++) {
@@ -583,16 +600,50 @@ int main(int argc, char **argv)
     }
 
     printf("\n## mc_rate (600 RPM, budget 3, recovery 0.2/s)\n\n");
-    printf("| profile | timing | tolerance | honest FPR | honest shots rejected |");
+    printf("| profile | timing | tolerance | honest FPR | honest shots rejected | of which stale |");
     for (c = 0; c < N_CHEATS; c++)
         if (g_cheats[c].kind == CHEAT_FIRE) printf(" %s |", g_cheats[c].label);
-    printf("\n|---|---|---|---|---|---|---|---|---|\n");
+    printf("\n|---|---|---|---|---|---|---|---|---|---|\n");
     for (p = 0; p < N_PROFILES; p++) {
-        for (k = 0; k < N_RATE; k++) {
+        const double shots = (double)(hs[p].shots ? hs[p].shots : 1);
+        for (k = 0; k < RATE_SWEEP0; k++) {
+            char timing[48];
+            if (k / N_TOLS == RATE_CLIENT_WINDOW)
+                snprintf(timing, sizeof timing, "client + %g s window", REORDER_WINDOW);
+            else
+                snprintf(timing, sizeof timing, "%s", k / N_TOLS == RATE_SERVER ? "server" : "client");
             fmt_fpr(b1, sizeof b1, hs[p].rate_fp[k], hs[p].n);
-            printf("| %s | %s | %.0f ms | %s | %.3f%% |", g_profiles[p].name,
-                   k < N_TOLS ? "client" : "server", 1e3 * g_rate_tols[k % N_TOLS], b1,
-                   100.0 * (double)hs[p].shots_rejected[k] / (double)(hs[p].shots ? hs[p].shots : 1));
+            printf("| %s | %s | %.0f ms | %s | %.3f%% | %.3f%% |", g_profiles[p].name, timing,
+                   1e3 * g_rate_tols[k % N_TOLS], b1, 100.0 * (double)hs[p].shots_rejected[k] / shots,
+                   100.0 * (double)hs[p].shots_stale[k] / shots);
+            for (c = 0; c < N_CHEATS; c++) {
+                if (g_cheats[c].kind != CHEAT_FIRE) continue;
+                fmt_detect(b1, sizeof b1, &rate_d[p][c][k]);
+                printf(" %s |", b1);
+            }
+            printf("\n");
+        }
+    }
+
+    /* Window sweep; the "off" row is the client row with the same tolerance. */
+    printf("\n## mc_rate reorder window (client timing, %.0f ms tolerance)\n\n", 1e3 * g_rate_tols[0]);
+    printf("| profile | reorder window | honest FPR | honest shots rejected |");
+    for (c = 0; c < N_CHEATS; c++)
+        if (g_cheats[c].kind == CHEAT_FIRE) printf(" %s |", g_cheats[c].label);
+    printf("\n|---|---|---|---|---|---|---|---|\n");
+    for (p = 0; p < N_PROFILES; p++) {
+        const double shots = (double)(hs[p].shots ? hs[p].shots : 1);
+        int w;
+        for (w = -1; w < N_WINDOWS; w++) {
+            char window[24];
+            k = w < 0 ? RATE_CLIENT * N_TOLS : RATE_SWEEP0 + w;
+            if (w < 0)
+                snprintf(window, sizeof window, "off");
+            else
+                snprintf(window, sizeof window, "%g s", g_windows[w]);
+            fmt_fpr(b1, sizeof b1, hs[p].rate_fp[k], hs[p].n);
+            printf("| %s | %s | %s | %.3f%% |", g_profiles[p].name, window, b1,
+                   100.0 * (double)hs[p].shots_rejected[k] / shots);
             for (c = 0; c < N_CHEATS; c++) {
                 if (g_cheats[c].kind != CHEAT_FIRE) continue;
                 fmt_detect(b1, sizeof b1, &rate_d[p][c][k]);
