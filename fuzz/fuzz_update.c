@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: MIT
  *
- * libFuzzer target for all three update functions. The input is decoded as
- * a stream of operations; values are either raw IEEE-754 bit patterns
- * (NaN, inf, subnormals, huge magnitudes) or small deltas from the previous
- * value so the fuzzer can also reach deep, realistic states (reordering,
- * duplicates, bursts). After every call the outputs and state are checked
- * for invariants; any violation aborts.
+ * libFuzzer target for all three update functions (mc_rate both without and
+ * with the reorder window). The input is decoded as a stream of operations;
+ * values are either raw IEEE-754 bit patterns (NaN, inf, subnormals, huge
+ * magnitudes) or small deltas from the previous value so the fuzzer can also
+ * reach deep, realistic states (reordering, duplicates, bursts). After every
+ * call the outputs and state are checked for invariants; any violation
+ * aborts.
  */
 #include "movecheck/movecheck.h"
 
@@ -74,6 +75,71 @@ static void check_result(const mc_result *res, mc_verdict ret)
     require((res->reasons & ~known) == 0);
 }
 
+/* Reorder window state: the remembered times are finite and ascending, and
+   replaying GCRA over them from recent_tat accepts every one of them and
+   gives back tat exactly. That replay is what the window relies on to
+   check a late action, so the accepted actions always conform. */
+static void check_rate_window(const mc_rate_state *s, const mc_rate_config *c)
+{
+    uint32_t i;
+    double tat;
+    require(isfinite(s->tat) && isfinite(s->debt) && isfinite(s->recent_tat));
+    require(s->debt >= 0.0 && s->debt <= 2.0 * c->budget);
+    require(s->recent_count <= MC_RATE_HISTORY);
+    require(s->reordered <= s->events);
+    if (!s->initialized) return;
+    require(s->recent_count > 0);
+    tat = s->recent_tat;
+    for (i = 0; i < s->recent_count; i++) {
+        require(isfinite(s->recent[i]));
+        require(i == 0 || s->recent[i - 1] <= s->recent[i]);
+        require(!(s->recent[i] < tat - c->tolerance));
+        tat = (s->recent[i] > tat ? s->recent[i] : tat) + c->min_interval;
+    }
+    require(tat == s->tat);
+    require(s->recent[s->recent_count - 1] <= s->last_time);
+}
+
+static int rate_window_has(const mc_rate_state *s, double t)
+{
+    uint32_t i;
+    for (i = 0; i < s->recent_count; i++)
+        if (s->recent[i] == t) return 1;
+    return 0;
+}
+
+/* The same rate config twice, the second with the reorder window on, fed
+   the same action times. */
+typedef struct rate_pair {
+    mc_rate_config cfg, wcfg;
+    mc_rate_state plain, window;
+    int in_order; /* no valid time so far was older than an earlier one */
+} rate_pair;
+
+static void fuzz_rate(rate_pair *p, double t)
+{
+    mc_result res, resw;
+    mc_verdict v, vw;
+    if (p->plain.initialized && isfinite(t) && t <= p->cfg.max_time && t >= -p->cfg.max_time &&
+        t < p->plain.last_time)
+        p->in_order = 0;
+    v = mc_rate_update(&p->plain, &p->cfg, t, &res);
+    check_result(&res, v);
+    require(isfinite(p->plain.tat) && isfinite(p->plain.debt));
+    require(p->plain.debt >= 0.0 && p->plain.debt <= 2.0 * p->cfg.budget);
+    require(isfinite(mc_rate_score(&p->plain, &p->cfg)));
+    vw = mc_rate_update(&p->window, &p->wcfg, t, &resw);
+    check_result(&resw, vw);
+    check_rate_window(&p->window, &p->wcfg);
+    if (resw.reasons == 0) require(rate_window_has(&p->window, t));
+    if (p->in_order) { /* in time order the window changes nothing */
+        require(resw.verdict == res.verdict && resw.reasons == res.reasons &&
+                resw.score == res.score);
+        require(p->window.tat == p->plain.tat && p->window.debt == p->plain.debt &&
+                p->window.reordered == 0);
+    }
+}
+
 /* Hook behaviour is also driven by the input. */
 typedef struct hook_ctx {
     reader *r;
@@ -108,7 +174,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     mc_rate_config rc;
     mc_clock_state cs;
     mc_move_state ms;
-    mc_rate_state rs;
+    rate_pair rp;
     double ct = 0.0, st = 0.0, pos[3] = {0, 0, 0}, rt = 0.0;
     uint8_t setup;
     int ops = 0;
@@ -146,13 +212,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         mcfg.states[1].flags = MC_STATE_ALLOW_FLIGHT;
     }
     mcfg.hooks.user = &hc;
+    rp.cfg = rc;
+    rp.wcfg = rc;
+    rp.wcfg.reorder_window = 0.5;
+    if (setup & 16u) {
+        mc_rate_config w2 = rp.wcfg;
+        w2.reorder_window = (setup & 32u) ? rd_raw(&r) : (double)rd_u8(&r) / 16.0;
+        if (mc_rate_config_validate(&w2) == 0 && w2.reorder_window > 0.0) rp.wcfg = w2;
+    }
     require(mc_clock_config_validate(&cc) == 0);
     require(mc_move_config_validate(&mcfg) == 0);
-    require(mc_rate_config_validate(&rc) == 0);
+    require(mc_rate_config_validate(&rp.cfg) == 0);
+    require(mc_rate_config_validate(&rp.wcfg) == 0 && rp.wcfg.reorder_window > 0.0);
 
     mc_clock_init(&cs, &cc);
     mc_move_init(&ms, &mcfg);
-    mc_rate_init(&rs, &rc);
+    mc_rate_init(&rp.plain, &rp.cfg);
+    mc_rate_init(&rp.window, &rp.wcfg);
+    rp.in_order = 1;
 
     while (r.n > 0 && ops++ < 4096) {
         uint8_t op = rd_u8(&r);
@@ -193,10 +270,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         case 2:
             rt = rd_val(&r, rt, 1.0 / 4096.0);
-            v = mc_rate_update(&rs, &rc, rt, &res);
-            check_result(&res, v);
-            require(isfinite(rs.tat) && isfinite(rs.debt));
-            require(rs.debt >= 0.0 && rs.debt <= 2.0 * rc.budget);
+            fuzz_rate(&rp, rt);
             break;
         default:
             if (op & 0x10) {
@@ -217,6 +291,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 }
                 require(cs.credit >= -cc.credit_cap && cs.credit <= cc.credit_cap);
                 require(isfinite(mc_clock_score(&cs, &cc)));
+            } else if (op & 0x40) {
+                /* A burst of rate actions spaced around min_interval, some
+                   of them late, so that the reorder history fills up and
+                   the window is exercised with a full history too. */
+                const int count = 1 + rd_u8(&r) % 64;
+                int k;
+                for (k = 0; k < count; k++) {
+                    const uint8_t b = rd_u8(&r);
+                    rt += rp.cfg.min_interval * (double)(b >> 2) / 16.0;
+                    if ((b & 3u) == 0)
+                        fuzz_rate(&rp, rt - rp.cfg.min_interval * (double)(rd_u8(&r) % 16u) / 4.0);
+                    else
+                        fuzz_rate(&rp, rt);
+                }
             } else {
                 (void)mc_reason_name((uint32_t)rd_u8(&r) << (op & 7u));
                 (void)mc_verdict_name((mc_verdict)(op >> 4));
