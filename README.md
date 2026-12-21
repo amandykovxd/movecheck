@@ -491,6 +491,10 @@ Not done yet (contributions welcome; *good first issue* ones are small):
 - [#9](https://github.com/amandykovxd/movecheck/issues/9) Godot / Unreal integration snippets
 - [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13), [#14](https://github.com/amandykovxd/movecheck/issues/14): fuzz corpus, single-header build, state serialization
 
+## Further reading
+
+- [Lag or speedhack? Telling them apart on the server with GCRA and a simulator](docs/blog/2026-12-21-lag-or-speedhack.md)
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Contributions welcome, see
