@@ -108,6 +108,34 @@ static int rate_window_has(const mc_rate_state *s, double t)
     return 0;
 }
 
+/* Every time the windowed checker accepted in the current input (at most
+   4096 operations of at most 64 actions each). */
+static double g_accepted[4096 * 64];
+static size_t g_n_accepted;
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* The guarantee itself, checked from scratch at the end of the input: all
+   accepted times, sorted, conform to GCRA(min_interval, tolerance), and
+   replaying them gives the checker's tat exactly. */
+static void check_rate_accepted(const mc_rate_state *s, const mc_rate_config *c)
+{
+    size_t i;
+    double tat;
+    if (g_n_accepted == 0) return;
+    qsort(g_accepted, g_n_accepted, sizeof g_accepted[0], cmp_double);
+    tat = g_accepted[0];
+    for (i = 0; i < g_n_accepted; i++) {
+        require(!(g_accepted[i] < tat - c->tolerance));
+        tat = (g_accepted[i] > tat ? g_accepted[i] : tat) + c->min_interval;
+    }
+    require(tat == s->tat);
+}
+
 /* The same rate config twice, the second with the reorder window on, fed
    the same action times. */
 typedef struct rate_pair {
@@ -131,8 +159,12 @@ static void fuzz_rate(rate_pair *p, double t)
     vw = mc_rate_update(&p->window, &p->wcfg, t, &resw);
     check_result(&resw, vw);
     check_rate_window(&p->window, &p->wcfg);
-    /* an accepted action is remembered, unless a full history forgot it at once */
-    if (resw.reasons == 0) require(rate_window_has(&p->window, t) || t < p->window.recent[0]);
+    if (resw.reasons == 0) {
+        /* remembered, unless a full history forgot it at once */
+        require(rate_window_has(&p->window, t) || t < p->window.recent[0]);
+        require(g_n_accepted < sizeof g_accepted / sizeof g_accepted[0]);
+        g_accepted[g_n_accepted++] = t;
+    }
     if (p->in_order) { /* in time order the window changes nothing */
         require(resw.verdict == res.verdict && resw.reasons == res.reasons &&
                 resw.score == res.score);
@@ -231,6 +263,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     mc_rate_init(&rp.plain, &rp.cfg);
     mc_rate_init(&rp.window, &rp.wcfg);
     rp.in_order = 1;
+    g_n_accepted = 0;
 
     while (r.n > 0 && ops++ < 4096) {
         uint8_t op = rd_u8(&r);
@@ -313,5 +346,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
         }
     }
+    check_rate_accepted(&rp.window, &rp.wcfg);
     return 0;
 }
