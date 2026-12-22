@@ -12,6 +12,7 @@ endfunction()
 movecheck_add_test(test_clock test_clock.c)
 movecheck_add_test(test_move test_move.c)
 movecheck_add_test(test_rate test_rate.c)
+movecheck_add_test(test_snapshot test_snapshot.c)
 
 # Fuzz target driven by a seeded random generator; runs on every compiler.
 add_executable(fuzz_smoke ${PROJECT_SOURCE_DIR}/fuzz/fuzz_update.c ${PROJECT_SOURCE_DIR}/fuzz/standalone.c)

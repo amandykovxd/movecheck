@@ -28,6 +28,7 @@
 #ifndef MOVECHECK_H
 #define MOVECHECK_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -352,6 +353,72 @@ void mc_rate_init(mc_rate_state *st, const mc_rate_config *cfg);
 mc_verdict mc_rate_update(mc_rate_state *st, const mc_rate_config *cfg,
                           double time, mc_result *out);
 double mc_rate_score(const mc_rate_state *st, const mc_rate_config *cfg);
+
+/* ------------------------------------------------------------------------ */
+/* Saving and loading state                                                 */
+/* ------------------------------------------------------------------------ */
+/*
+ * Write a checker's state to a byte buffer and read it back, to hand a
+ * player over to another server instance or to save a session. The state
+ * structs can be copied within one build, but only this layout is stable.
+ * A loaded state continues where the saved one stopped: the same input gives
+ * bit-identical results.
+ *
+ * serialize writes mc_*_state_serialized_size(st) bytes to buf. It returns 0
+ * on success, or -1 without writing anything if a pointer is NULL, size is
+ * too small, cfg doesn't pass its *_config_validate(), or a checker running
+ * cfg can't be in state st (st was never initialized, or its config was
+ * changed on the way, for example).
+ *
+ * deserialize takes the exact size of the snapshot. It returns 0 on success,
+ * or -1 without touching st if a pointer is NULL, cfg doesn't pass its
+ * *_config_validate(), or the snapshot
+ *   - has the wrong size, type tag or version;
+ *   - contains NaN, an infinity or a value outside its range;
+ *   - contradicts itself, e.g. more time credit than the client time claimed
+ *     in the current rate window leaves;
+ *   - doesn't fit cfg: the values have to be possible with its limits. Other
+ *     changes to the config are not noticed, so use the same one on both sides.
+ *
+ * What loading can't notice is a wrong value that is possible too. The state
+ * is then as strict as cfg makes any other, but not the one that was saved:
+ *   all    counters, reasons_seen and times can be others that fit together
+ *   clock  credit can be higher, up to the limit above; rate can be another
+ *
+ * A snapshot is NOT authenticated. Anyone who can change one can clear a
+ * player's record. If it passes through anything you don't trust (the client
+ * above all), add a MAC that also covers the player, the checker and a
+ * session or sequence number, and verify it before calling deserialize. A
+ * client can still withhold its snapshot; don't reward that with a clean
+ * record.
+ *
+ * Times are saved as you fed them in, and have to go on from there after
+ * loading. If the new server's clock is behind, input is rejected until it
+ * catches up, and if that takes longer than the player's time credit lasts,
+ * mc_clock then flags an honest player. If it is ahead, the difference counts
+ * as time that has passed. If the client's clock starts over, call
+ * mc_clock_resync.
+ *
+ * Layout, version 1. No padding; integers are little-endian, f64 is the
+ * IEEE-754 bit pattern of a double as a little-endian u64.
+ *
+ *   all    u8 tag ('C' clock), u8 version (1)
+ *   clock  f64 last_server, last_client, credit, win_server, win_client, rate;
+ *          u32 has_rate, initialized, reasons_seen;
+ *          u64 packets, invalid, stale, resyncs
+ */
+
+/* Sizes in bytes. */
+#define MC_CLOCK_STATE_SERIALIZED_SIZE 94
+
+/* Bytes serialize needs for st; 0 if st is NULL or can't be serialized. */
+size_t mc_clock_state_serialized_size(const mc_clock_state *st);
+
+int mc_clock_state_serialize(const mc_clock_state *st, const mc_clock_config *cfg,
+                             uint8_t *buf, size_t size);
+
+int mc_clock_state_deserialize(mc_clock_state *st, const mc_clock_config *cfg,
+                               const uint8_t *buf, size_t size);
 
 #ifdef __cplusplus
 }
