@@ -375,15 +375,23 @@ double mc_rate_score(const mc_rate_state *st, const mc_rate_config *cfg);
  * *_config_validate(), or the snapshot
  *   - has the wrong size, type tag or version;
  *   - contains NaN, an infinity or a value outside its range;
- *   - contradicts itself, e.g. more time credit than the client time claimed
- *     in the current rate window leaves;
- *   - doesn't fit cfg: the values have to be possible with its limits. Other
- *     changes to the config are not noticed, so use the same one on both sides.
+ *   - contradicts itself, e.g. a debt without the reason that raised it, or
+ *     more time credit than the client time claimed in the current rate window
+ *     leaves;
+ *   - doesn't fit cfg: the values have to be possible with its limits, and
+ *     up_axis has to be the same as when the state was saved. Other changes to
+ *     the config are not noticed, so use the same one on both sides.
  *
  * What loading can't notice is a wrong value that is possible too. The state
  * is then as strict as cfg makes any other, but not the one that was saved:
  *   all    counters, reasons_seen and times can be others that fit together
  *   clock  credit can be higher, up to the limit above; rate can be another
+ *   move   debts can be lower, down to 0: a clean record. Another last_pos is
+ *          a free teleport. Another ground_height, rise_excess or air_time
+ *          leaves the rest of one jump unchecked, and another movement state
+ *          gives the player its limits for up to state_grace
+ * With budget_recovery 0, mc_move never lowers penalty_debt. Loading doesn't
+ * notice a lower one in that case either.
  *
  * A snapshot is NOT authenticated. Anyone who can change one can clear a
  * player's record. If it passes through anything you don't trust (the client
@@ -397,28 +405,40 @@ double mc_rate_score(const mc_rate_state *st, const mc_rate_config *cfg);
  * catches up, and if that takes longer than the player's time credit lasts,
  * mc_clock then flags an honest player. If it is ahead, the difference counts
  * as time that has passed. If the client's clock starts over, call
- * mc_clock_resync.
+ * mc_clock_resync, and initialize mc_move instead of loading it.
  *
  * Layout, version 1. No padding; integers are little-endian, f64 is the
  * IEEE-754 bit pattern of a double as a little-endian u64.
  *
- *   all    u8 tag ('C' clock), u8 version (1)
+ *   all    u8 tag ('C' clock, 'M' move), u8 version (1)
  *   clock  f64 last_server, last_client, credit, win_server, win_client, rate;
  *          u32 has_rate, initialized, reasons_seen;
  *          u64 packets, invalid, stale, resyncs
+ *   move   u32 up_axis (from the config);
+ *          f64 last_client, last_server, last_pos[3], last_vel[2], speed_debt,
+ *              vertical_debt, penalty_debt, ground_height, air_time,
+ *              rise_excess, state_change_time;
+ *          u32 cur_state, prev_state, has_vel, initialized, reasons_seen;
+ *          u64 samples, invalid, stale, teleports
  */
 
 /* Sizes in bytes. */
 #define MC_CLOCK_STATE_SERIALIZED_SIZE 94
+#define MC_MOVE_STATE_SERIALIZED_SIZE 170
 
 /* Bytes serialize needs for st; 0 if st is NULL or can't be serialized. */
 size_t mc_clock_state_serialized_size(const mc_clock_state *st);
+size_t mc_move_state_serialized_size(const mc_move_state *st);
 
 int mc_clock_state_serialize(const mc_clock_state *st, const mc_clock_config *cfg,
                              uint8_t *buf, size_t size);
+int mc_move_state_serialize(const mc_move_state *st, const mc_move_config *cfg,
+                            uint8_t *buf, size_t size);
 
 int mc_clock_state_deserialize(mc_clock_state *st, const mc_clock_config *cfg,
                                const uint8_t *buf, size_t size);
+int mc_move_state_deserialize(mc_move_state *st, const mc_move_config *cfg,
+                              const uint8_t *buf, size_t size);
 
 #ifdef __cplusplus
 }
