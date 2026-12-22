@@ -222,6 +222,68 @@ without the window.
   never go backwards, so the window has no effect when you time actions by
   those.
 
+## Saving and loading state
+
+A checker's state can be written to a byte buffer and read back, to hand a
+player over to another server instance or to keep a session across a restart.
+The loaded state continues where the saved one stopped, with bit-identical
+results.
+
+```c
+/* old instance */
+uint8_t buf[MC_CLOCK_STATE_SERIALIZED_SIZE];
+if (mc_clock_state_serialize(&player, &cfg, buf, sizeof buf) != 0) { /* player never ran with cfg */ }
+
+/* new instance, same config */
+if (mc_clock_state_deserialize(&player, &cfg, buf, sizeof buf) != 0)
+    mc_clock_init(&player, &cfg);          /* rejected: start afresh */
+```
+
+`mc_move` and `mc_rate` have the same functions.
+`mc_*_state_serialized_size(&st)` returns the number of bytes a state needs.
+
+| Checker | Snapshot size | Single-bit flips rejected |
+|---|---|---|
+| `mc_clock` | 94 bytes | 336 of 752 |
+| `mc_move` | 170 bytes | 430 of 1360 |
+| `mc_rate` | 82 bytes | 447 of 656 |
+| `mc_rate` with `reorder_window` | 82 bytes + 8 per remembered action, at most 338 | 1288 of 2704 |
+
+The last column was measured on one snapshot each from the middle of an honest
+session. To reproduce the table: `ctest --test-dir build -R test_snapshot -V`.
+The layout is little-endian on every platform, starts with a type tag and a
+version byte, and is written down in `movecheck.h`.
+
+**What loading checks.** Size, tag and version; NaN, infinities and ranges;
+whether the fields agree with each other (debt needs a reason that raised it,
+time credit has to fit the client time claimed in the current rate window,
+remembered actions have to conform and lead to the saved `TAT`); and whether
+all of it is possible with the config you pass. If not, the function returns -1
+and doesn't touch the state.
+
+**What it can't notice.** A wrong value that is possible too, like the flips in
+the table that weren't rejected: less debt (down to none), more time credit (up
+to what the rate window allows), another position, other times, movement states
+or counters. `movecheck.h` lists what that means for each checker. Nor does it
+notice a different config, as long as the values are possible with it: only
+`up_axis` and whether `reorder_window` is on are saved.
+
+**A snapshot is not authenticated.** Whoever can change one can clear a
+player's record. If it passes through anything you don't trust, the game client
+above all, add a MAC (HMAC-SHA-256, for example) that also covers the player,
+the checker and a session or sequence number, so that an old snapshot can't be
+used again, and verify it before loading. A client can still withhold or break
+its snapshot, so don't reward that with a clean record.
+
+**Times have to go on.** Server times on the new instance have to continue
+those of the old one. If the clocks differ, shift the new one's times, and count
+the time the transfer took. If the new clock is behind, input is rejected until
+it catches up, and if that takes longer than the time credit the player has left
+(at most `credit_cap`), `mc_clock` then flags an honest player. If it is ahead,
+the difference counts as time that has passed.
+If the client's clock starts over, call `mc_clock_resync`, and
+`mc_move_init` and `mc_rate_init` instead of loading those two.
+
 ## Evaluation (synthetic traces)
 
 `tools/mcsim` generates seeded player sessions, delivers their packets to the
@@ -428,9 +490,11 @@ numbers are inflated by the same false alarms.
 - Total: every update function accepts any input (NaN, infinities, huge
   values, reordered or duplicated packets) without crashing or producing a
   non-finite score; invalid input is reported as `MC_REASON_INVALID_INPUT`
-  and leaves the state untouched. Checked by a libFuzzer target (120 s per CI
-  run), a seeded `fuzz_smoke` CTest on every compiler, and an ASan/UBSan
-  build of the whole test suite.
+  and leaves the state untouched. Loading a snapshot accepts any bytes and
+  either rejects them or gives a state within the same limits. Checked by two
+  libFuzzer targets (updates for 120 s and snapshots for 60 s per CI run),
+  seeded smoke runs of both on every compiler, and an ASan/UBSan build of the
+  whole test suite.
 - Deterministic: IEEE-754 doubles using only `+ - * /`, comparisons and
   `sqrt`; built with `-ffp-contract=off` on GCC/Clang. A golden-hash test
   (`tests/test_determinism.c`) checks bit-identical results on Linux
@@ -478,7 +542,8 @@ There are no install rules yet ([#5](https://github.com/amandykovxd/movecheck/is
 ## Status and roadmap
 
 Done: `mc_clock` (with `mc_clock_resync`), `mc_move`, `mc_rate` (with a
-reorder window for client timestamps); unit and property tests; fuzzing;
+reorder window for client timestamps); saving and loading state; unit and
+property tests; fuzzing;
 sanitizers; determinism test; CI on Linux/macOS/Windows; `mcsim`
 evaluation simulator.
 
@@ -489,7 +554,7 @@ Not done yet (contributions welcome; *good first issue* ones are small):
 - [#6](https://github.com/amandykovxd/movecheck/issues/6) examples (quickstart, minimal UDP server)
 - [#8](https://github.com/amandykovxd/movecheck/issues/8) design document with full derivations
 - [#9](https://github.com/amandykovxd/movecheck/issues/9) Godot / Unreal integration snippets
-- [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13), [#14](https://github.com/amandykovxd/movecheck/issues/14): fuzz corpus, single-header build, state serialization
+- [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13): fuzz corpus, single-header build
 
 ## Further reading
 

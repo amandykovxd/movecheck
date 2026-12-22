@@ -91,3 +91,7 @@ jobs:
         run: |
           mkdir -p corpus
           ./build/fuzz/fuzz_update -max_total_time=120 -max_len=4096 -print_final_stats=1 corpus
+      - name: Fuzz snapshot loading for 60 seconds
+        run: |
+          mkdir -p corpus-deserialize
+          ./build/fuzz/fuzz_deserialize -max_total_time=60 -max_len=4096 -print_final_stats=1 corpus-deserialize

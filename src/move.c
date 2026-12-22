@@ -318,3 +318,144 @@ mc_verdict mc_move_update(mc_move_state *st, const mc_move_config *cfg,
     st->reasons_seen |= reasons;
     return mc_emit(out, v, reasons, score);
 }
+
+/* Snapshots. */
+
+#define MOVE_TAG 0x4d /* 'M' */
+#define MOVE_LAYOUT 1
+
+/* Nonzero if a checker running cfg can be in state s. Every condition here
+   is one that the functions above maintain. */
+static int move_state_valid(const mc_move_state *s, const mc_move_config *cfg)
+{
+    const uint32_t seen = s->reasons_seen;
+    const uint32_t penalties = MC_REASON_ACCEL | MC_REASON_VERTICAL | MC_REASON_HOVER |
+                               MC_REASON_COLLISION;
+    const uint32_t known = MC_REASON_INVALID_INPUT | MC_REASON_STALE | MC_REASON_SPEED |
+                           MC_REASON_TELEPORT | penalties;
+    const double max_debt = 2.0 * cfg->budget;
+    const double max_vel = 2.0 * cfg->max_coord / MC_MIN_VEL_DT;
+    int k;
+
+    if (s->initialized > 1 || s->has_vel > 1 || (seen & ~known)) return 0;
+    if (!mc_counter_matches(s->invalid, seen, MC_REASON_INVALID_INPUT) ||
+        !mc_counter_matches(s->stale, seen, MC_REASON_STALE) ||
+        !mc_counter_matches(s->teleports, seen, MC_REASON_TELEPORT) ||
+        s->samples > MC_COUNTER_MAX)
+        return 0;
+
+    if (!s->initialized) /* only invalid input so far, the rest is still 0 */
+        return ((seen & ~MC_REASON_INVALID_INPUT) | s->samples | s->has_vel | s->cur_state |
+                s->prev_state | mc_f64_bits(s->last_client) | mc_f64_bits(s->last_server) |
+                mc_f64_bits(s->last_pos[0]) | mc_f64_bits(s->last_pos[1]) | mc_f64_bits(s->last_pos[2]) |
+                mc_f64_bits(s->last_vel[0]) | mc_f64_bits(s->last_vel[1]) | mc_f64_bits(s->speed_debt) |
+                mc_f64_bits(s->vertical_debt) | mc_f64_bits(s->penalty_debt) |
+                mc_f64_bits(s->ground_height) | mc_f64_bits(s->air_time) | mc_f64_bits(s->rise_excess) |
+                mc_f64_bits(s->state_change_time)) == 0;
+
+    /* The first sample is neither stale nor a teleport. */
+    if (s->samples < 1 + s->stale + s->teleports) return 0;
+
+    /* These index cfg->states[]. */
+    if (s->cur_state >= cfg->state_count || s->prev_state >= cfg->state_count) return 0;
+
+    if (!mc_in_range(s->last_client, cfg->max_time) || !mc_in_range(s->last_server, cfg->max_time))
+        return 0;
+    /* A state change in the future would stretch the grace window. */
+    if (!mc_between(s->state_change_time, -cfg->max_time, s->last_client)) return 0;
+    for (k = 0; k < 3; k++)
+        if (!mc_in_range(s->last_pos[k], cfg->max_coord)) return 0;
+    if (!mc_in_range(s->ground_height, cfg->max_coord)) return 0;
+    if (!mc_in_range(s->last_vel[0], max_vel) || !mc_in_range(s->last_vel[1], max_vel)) return 0;
+
+    if (!mc_between(s->speed_debt, 0.0, max_debt) || !mc_between(s->vertical_debt, 0.0, max_debt) ||
+        !mc_between(s->penalty_debt, 0.0, max_debt))
+        return 0;
+    /* Time in the air is part of the client time that has passed; the margin
+       covers the rounding of billions of samples. */
+    if (!mc_between(s->air_time, 0.0, (s->last_client + cfg->max_time) * (1.0 + 1e-6))) return 0;
+    if (!mc_between(s->rise_excess, 0.0, 2.0 * cfg->max_coord)) return 0;
+
+    /* Whatever raised one of these also raised a reason. */
+    if (s->speed_debt > 0.0 && !(seen & MC_REASON_SPEED)) return 0;
+    if (s->vertical_debt > 0.0 && !(seen & MC_REASON_VERTICAL)) return 0;
+    if (s->penalty_debt > 0.0 && !(seen & penalties)) return 0;
+    if (s->rise_excess > 0.0 && !(seen & MC_REASON_VERTICAL)) return 0;
+    if (s->air_time > cfg->max_air_time && !(seen & MC_REASON_HOVER)) return 0;
+    if (s->teleports && !(seen & (MC_REASON_SPEED | MC_REASON_VERTICAL))) return 0;
+    return 1;
+}
+
+static void move_layout(mc_snapshot *b, mc_move_state *s, uint32_t *up_axis)
+{
+    mc_snapshot_u32(b, up_axis);
+    mc_snapshot_f64(b, &s->last_client);
+    mc_snapshot_f64(b, &s->last_server);
+    mc_snapshot_f64(b, &s->last_pos[0]);
+    mc_snapshot_f64(b, &s->last_pos[1]);
+    mc_snapshot_f64(b, &s->last_pos[2]);
+    mc_snapshot_f64(b, &s->last_vel[0]);
+    mc_snapshot_f64(b, &s->last_vel[1]);
+    mc_snapshot_f64(b, &s->speed_debt);
+    mc_snapshot_f64(b, &s->vertical_debt);
+    mc_snapshot_f64(b, &s->penalty_debt);
+    mc_snapshot_f64(b, &s->ground_height);
+    mc_snapshot_f64(b, &s->air_time);
+    mc_snapshot_f64(b, &s->rise_excess);
+    mc_snapshot_f64(b, &s->state_change_time);
+    mc_snapshot_u32(b, &s->cur_state);
+    mc_snapshot_u32(b, &s->prev_state);
+    mc_snapshot_u32(b, &s->has_vel);
+    mc_snapshot_u32(b, &s->initialized);
+    mc_snapshot_u32(b, &s->reasons_seen);
+    mc_snapshot_u64(b, &s->samples);
+    mc_snapshot_u64(b, &s->invalid);
+    mc_snapshot_u64(b, &s->stale);
+    mc_snapshot_u64(b, &s->teleports);
+}
+
+size_t mc_move_state_serialized_size(const mc_move_state *st)
+{
+    return st ? MC_MOVE_STATE_SERIALIZED_SIZE : 0;
+}
+
+int mc_move_state_serialize(const mc_move_state *st, const mc_move_config *cfg,
+                            uint8_t *buf, size_t size)
+{
+    mc_move_state s;
+    mc_snapshot b;
+    uint32_t up_axis;
+
+    if (!st || !buf || size < MC_MOVE_STATE_SERIALIZED_SIZE) return -1;
+    if (mc_move_config_validate(cfg) != 0 || !move_state_valid(st, cfg)) return -1;
+
+    s = *st;
+    up_axis = cfg->up_axis;
+    buf[0] = MOVE_TAG;
+    buf[1] = MOVE_LAYOUT;
+    b.out = buf + 2;
+    b.in = NULL;
+    move_layout(&b, &s, &up_axis);
+    return 0;
+}
+
+int mc_move_state_deserialize(mc_move_state *st, const mc_move_config *cfg,
+                              const uint8_t *buf, size_t size)
+{
+    mc_move_state s;
+    mc_snapshot b;
+    uint32_t up_axis;
+
+    if (!st || !buf || size != MC_MOVE_STATE_SERIALIZED_SIZE) return -1;
+    if (buf[0] != MOVE_TAG || buf[1] != MOVE_LAYOUT) return -1;
+    if (mc_move_config_validate(cfg) != 0) return -1;
+
+    memset(&s, 0, sizeof s);
+    b.out = NULL;
+    b.in = buf + 2;
+    move_layout(&b, &s, &up_axis);
+    /* last_vel and ground_height mean something else with another up axis. */
+    if (up_axis != cfg->up_axis || !move_state_valid(&s, cfg)) return -1;
+    *st = s;
+    return 0;
+}
