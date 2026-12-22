@@ -6,7 +6,8 @@
  * magnitudes) or small deltas from the previous value so the fuzzer can also
  * reach deep, realistic states (reordering, duplicates, bursts). After every
  * call the outputs and state are checked for invariants; any violation
- * aborts.
+ * aborts. Now and then, and at the end, the states are handed over through a
+ * snapshot, which must not change anything.
  */
 #include "fuzz_common.h"
 
@@ -246,10 +247,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             } else {
                 (void)mc_reason_name((uint32_t)rd_u8(&r) << (op & 7u));
                 (void)mc_verdict_name((mc_verdict)(op >> 4));
+                hand_over_clock(&cs, &cc);
+                hand_over_move(&ms, &mcfg);
+                hand_over_rate(&rp.plain, &rp.cfg);
+                hand_over_rate(&rp.window, &rp.wcfg);
             }
             break;
         }
     }
+    hand_over_clock(&cs, &cc);
+    hand_over_move(&ms, &mcfg);
+    hand_over_rate(&rp.plain, &rp.cfg);
+    hand_over_rate(&rp.window, &rp.wcfg);
     check_rate_accepted(&rp.window, &rp.wcfg);
     return 0;
 }

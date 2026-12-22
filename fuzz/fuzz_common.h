@@ -8,6 +8,7 @@
 
 #include "movecheck/movecheck.h"
 
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -94,6 +95,9 @@ static inline void check_rate_window(const mc_rate_state *s, const mc_rate_confi
         tat = (s->recent[i] > tat ? s->recent[i] : tat) + c->min_interval;
     }
     require(tat == s->tat);
+    /* recent_tat is -DBL_MAX exactly as long as nothing was forgotten. */
+    require((s->recent_tat == -DBL_MAX) == (s->events - s->rejected == s->recent_count));
+    require(s->recent_tat == -DBL_MAX || s->recent_tat >= -c->max_time);
     require(s->recent[s->recent_count - 1] <= s->last_time);
 }
 
@@ -102,5 +106,25 @@ static inline int cmp_double(const void *a, const void *b)
     double x = *(const double *)a, y = *(const double *)b;
     return x < y ? -1 : (x > y ? 1 : 0);
 }
+
+/* hand_over_clock, _move and _rate take a state through a snapshot, as when a
+   player moves to another server. Every state that updates can leave behind
+   has to be saved, load, and save to the same bytes again. */
+#define DEFINE_HAND_OVER(kind)                                                                 \
+    static inline void hand_over_##kind(mc_##kind##_state *st, const mc_##kind##_config *cfg)  \
+    {                                                                                          \
+        uint8_t saved[MC_RATE_STATE_SERIALIZED_MAX], again[MC_RATE_STATE_SERIALIZED_MAX];      \
+        const size_t n = mc_##kind##_state_serialized_size(st);                                \
+        mc_##kind##_state loaded;                                                              \
+        memset(&loaded, 0xa5, sizeof loaded);                                                  \
+        require(mc_##kind##_state_serialize(st, cfg, saved, n) == 0);                          \
+        require(mc_##kind##_state_deserialize(&loaded, cfg, saved, n) == 0);                   \
+        require(mc_##kind##_state_serialize(&loaded, cfg, again, n) == 0);                     \
+        require(memcmp(saved, again, n) == 0);                                                 \
+        *st = loaded;                                                                          \
+    }
+DEFINE_HAND_OVER(clock)
+DEFINE_HAND_OVER(move)
+DEFINE_HAND_OVER(rate)
 
 #endif
