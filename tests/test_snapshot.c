@@ -11,10 +11,11 @@
 #include "mc_test.h"
 #include "mc_prng.h"
 
+#include <float.h>
 #include <string.h>
 
 #define TICK (1.0 / 60.0)
-#define MAX_SIZE MC_MOVE_STATE_SERIALIZED_SIZE
+#define MAX_SIZE MC_RATE_STATE_SERIALIZED_MAX
 
 /* ---------------------------------------------------------------------- */
 /* The checkers behind one interface                                      */
@@ -23,6 +24,7 @@
 typedef union any_state {
     mc_clock_state clock;
     mc_move_state move;
+    mc_rate_state rate;
 } any_state;
 
 typedef struct checker {
@@ -37,6 +39,7 @@ typedef struct checker {
 
 static size_t clock_size(const any_state *st) { return mc_clock_state_serialized_size(&st->clock); }
 static size_t move_size(const any_state *st) { return mc_move_state_serialized_size(&st->move); }
+static size_t rate_size(const any_state *st) { return mc_rate_state_serialized_size(&st->rate); }
 
 static int clock_save(const any_state *st, const void *cfg, uint8_t *buf, size_t size)
 {
@@ -46,6 +49,11 @@ static int move_save(const any_state *st, const void *cfg, uint8_t *buf, size_t 
 {
     return mc_move_state_serialize(&st->move, (const mc_move_config *)cfg, buf, size);
 }
+static int rate_save(const any_state *st, const void *cfg, uint8_t *buf, size_t size)
+{
+    return mc_rate_state_serialize(&st->rate, (const mc_rate_config *)cfg, buf, size);
+}
+
 static int clock_load(any_state *st, const void *cfg, const uint8_t *buf, size_t size)
 {
     return mc_clock_state_deserialize(&st->clock, (const mc_clock_config *)cfg, buf, size);
@@ -54,6 +62,11 @@ static int move_load(any_state *st, const void *cfg, const uint8_t *buf, size_t 
 {
     return mc_move_state_deserialize(&st->move, (const mc_move_config *)cfg, buf, size);
 }
+static int rate_load(any_state *st, const void *cfg, const uint8_t *buf, size_t size)
+{
+    return mc_rate_state_deserialize(&st->rate, (const mc_rate_config *)cfg, buf, size);
+}
+
 static int in_range(double x, double lo, double hi) { return isfinite(x) && x >= lo && x <= hi; }
 
 /* Packets until a clock running at 2x is flagged. */
@@ -148,10 +161,69 @@ static int move_sane(const any_state *any, const void *config)
     return move_probe(&copy, cfg) <= move_probe(&fresh, cfg) + grace + 1;
 }
 
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* Shots until rapid fire at twice the allowed rate is flagged. */
+static int rate_probe(mc_rate_state *st, const mc_rate_config *cfg)
+{
+    double t = st->last_time;
+    int i;
+    for (i = 1; i < 1000; i++) {
+        t += 0.5 * cfg->min_interval;
+        if (mc_rate_update(st, cfg, t, NULL) == MC_VERDICT_VIOLATION) break;
+    }
+    return i;
+}
+
+static int rate_sane(const any_state *any, const void *config)
+{
+    const mc_rate_config *cfg = (const mc_rate_config *)config;
+    const mc_rate_state *s = &any->rate;
+    double times[MC_RATE_HISTORY + 200], tat;
+    mc_rate_state fresh, copy;
+    mc_prng rng;
+    size_t n = 0, i;
+
+    if (s->recent_count > MC_RATE_HISTORY) return 0;
+    if (!in_range(s->debt, 0.0, 2.0 * cfg->budget) || !isfinite(s->tat) ||
+        !in_range(s->last_time, -cfg->max_time, cfg->max_time))
+        return 0;
+
+    mc_rate_init(&fresh, cfg);
+    mc_rate_update(&fresh, cfg, 0.0, NULL);
+    copy = *s;
+    if (rate_probe(&copy, cfg) > rate_probe(&fresh, cfg) + 1) return 0;
+
+    /* Shots at random times around last_time: with those it remembers, the
+       ones that are accepted conform to the rate. */
+    for (i = 0; i < s->recent_count; i++) times[n++] = s->recent[i];
+    copy = *s;
+    mc_prng_seed(&rng, 7);
+    for (i = 0; i < 200; i++) {
+        mc_result r;
+        const double t = s->last_time + mc_prng_range(&rng, -1.0, 2.0);
+        mc_rate_update(&copy, cfg, t, &r);
+        if (r.reasons == 0) times[n++] = t;
+    }
+    qsort(times, n, sizeof times[0], cmp_double);
+    tat = s->recent_count ? s->recent_tat : -DBL_MAX;
+    for (i = 0; i < n; i++) {
+        if (times[i] < tat - cfg->tolerance) return 0;
+        tat = (times[i] > tat ? times[i] : tat) + cfg->min_interval;
+    }
+    return 1;
+}
+
 static const checker CLOCK = {"clock", sizeof(mc_clock_state), clock_size,
                               clock_save, clock_load, clock_sane};
 static const checker MOVE = {"move", sizeof(mc_move_state), move_size,
                              move_save, move_load, move_sane};
+static const checker RATE = {"rate", sizeof(mc_rate_state), rate_size,
+                             rate_save, rate_load, rate_sane};
 
 /* Loads from a heap copy of exactly the given size, so that the sanitizers
    see any read past the end, into a state filled with a pattern, which has to
@@ -182,6 +254,8 @@ typedef struct session {
     mc_prng rng;
     double client, server;
     double pos[3], vz;            /* move */
+    double shot, late[4];         /* rate: the next shot, and those on their way */
+    int n_late;
 } session;
 
 static void session_start(session *s, uint64_t seed)
@@ -190,6 +264,7 @@ static void session_start(session *s, uint64_t seed)
     mc_prng_seed(&s->rng, seed);
     s->client = 50.0;
     s->server = 1000.0;
+    s->shot = 50.0;
 }
 
 static double session_garbage(session *s)
@@ -263,8 +338,31 @@ static void move_step(session *s, int step, const mc_move_config *cfg, mc_move_s
     }
 }
 
+/* Shots that go through a small buffer which releases a random one, so some
+   are late; a few are garbage; rapid fire from step 3000 to 3200. */
+static void rate_step(session *s, int step, const mc_rate_config *cfg, mc_rate_state *st, int n,
+                      mc_result *res)
+{
+    const double u = mc_prng_unit(&s->rng);
+    double t;
+    int k;
+    while (s->n_late < 4) {
+        s->shot += cfg->min_interval * (step >= 3000 && step < 3200 ? 0.5 : 1.0) +
+                   0.01 * mc_prng_unit(&s->rng);
+        if (mc_prng_unit(&s->rng) < 0.03) s->shot += mc_prng_range(&s->rng, 0.0, 3.0);
+        s->late[s->n_late++] = s->shot;
+    }
+    k = u < 0.7 ? 0 : (int)(mc_prng_next(&s->rng) % 4u);
+    t = s->late[k];
+    memmove(&s->late[k], &s->late[k + 1], (size_t)(3 - k) * sizeof s->late[0]);
+    s->n_late--;
+    if (u > 0.995) t = session_garbage(s);
+    for (k = 0; k < n; k++) mc_rate_update(&st[k], cfg, t, &res[k]);
+}
+
 static mc_clock_config g_clock;
 static mc_move_config g_move;
+static mc_rate_config g_rate, g_rate_window;
 
 static void configs_init(void)
 {
@@ -275,8 +373,12 @@ static void configs_init(void)
     g_move.states[1] = g_move.states[0];
     g_move.states[1].max_speed = 9.0;
     g_move.hooks.ground_distance = flat_ground;
+    mc_rate_config_default(&g_rate);
+    g_rate_window = g_rate;
+    g_rate_window.reorder_window = 0.5;
     CHECK(mc_clock_config_validate(&g_clock) == 0);
     CHECK(mc_move_config_validate(&g_move) == 0);
+    CHECK(mc_rate_config_validate(&g_rate) == 0 && mc_rate_config_validate(&g_rate_window) == 0);
 }
 
 /* Valid snapshots from different points of the sessions, for the tests that
@@ -346,6 +448,29 @@ static void collect_move_samples(void)
     sample_add(&MOVE, &g_move, "speed cheat", &st);
 }
 
+static void collect_rate_samples(void)
+{
+    mc_rate_state st;
+    int w;
+    for (w = 0; w < 2; w++) {
+        const mc_rate_config *cfg = w ? &g_rate_window : &g_rate;
+        session s;
+        mc_result r;
+        int i;
+        mc_rate_init(&st, cfg);
+        sample_add(&RATE, cfg, w ? "new, window on" : "new", &st);
+        session_start(&s, 13);
+        for (i = 0; i < 3100; i++) {
+            rate_step(&s, i, cfg, &st, 1, &r);
+            if (i == 10) sample_add(&RATE, cfg, w ? "first shots, window on" : "first shots", &st);
+            if (i == 2000) sample_add(&RATE, cfg, w ? "honest, window on" : "honest", &st);
+        }
+        CHECK(st.debt > 1.0 && (w == 0) == (st.recent_count == 0));
+        sample_add(&RATE, cfg, w ? "rapid fire, window on" : "rapid fire", &st);
+    }
+    CHECK(st.recent_count == MC_RATE_HISTORY && st.reordered > 0);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Layout                                                                 */
 /* ---------------------------------------------------------------------- */
@@ -395,6 +520,25 @@ static const uint8_t golden_move[] = {
     0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* stale 2 */
     0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* teleports 4 */
 };
+static const uint8_t golden_rate[] = {
+    0x52, 0x01,                                     /* tag 'R', version 1 */
+    0x01, 0x00, 0x00, 0x00,                         /* reorder window on */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x24, 0x40, /* tat 10.125 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f, /* debt 1.5 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x24, 0x40, /* last_time 10.0625 */
+    0x01, 0x00, 0x00, 0x00,                         /* initialized 1 */
+    0x03, 0x02, 0x00, 0x00,                         /* reasons_seen 0x203 */
+    0x2c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* events 300 */
+    0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* rejected 4 */
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* invalid 1 */
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* reordered 2 */
+    0x03, 0x00, 0x00, 0x00,                         /* recent_count 3 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23, 0x40, /* recent_tat 9.5 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23, 0x40, /* recent[0] 9.5 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x23, 0x40, /* recent[1] 9.75 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x40, /* recent[2] 10.0 */
+};
+
 static void test_golden_clock(void)
 {
     any_state st;
@@ -427,6 +571,49 @@ static void test_golden_move(void)
     CHECK(mc_move_state_serialized_size(s) == sizeof golden_move);
     CHECK(mc_move_state_serialize(s, &g_move, buf, sizeof buf) == 0);
     CHECK(memcmp(buf, golden_move, sizeof golden_move) == 0);
+}
+
+/* min_interval 0.125 and tolerance 0.03125, so that the times are exact. */
+static void golden_rate_config(mc_rate_config *cfg)
+{
+    mc_rate_config_default(cfg);
+    cfg->min_interval = 0.125;
+    cfg->tolerance = 0.03125;
+    cfg->reorder_window = 0.5;
+}
+
+static void test_golden_rate(void)
+{
+    mc_rate_config cfg;
+    any_state st;
+    uint8_t buf[MAX_SIZE], plain[82];
+    const mc_rate_state *s = &st.rate;
+    int i, rest = 1;
+    golden_rate_config(&cfg);
+    CHECK(load(&RATE, &cfg, golden_rate, sizeof golden_rate, &st) == 0);
+    CHECK(s->tat == 10.125 && s->debt == 1.5 && s->last_time == 10.0625);
+    CHECK(s->initialized == 1 && s->reasons_seen == 0x203);
+    CHECK(s->events == 300 && s->rejected == 4 && s->invalid == 1 && s->reordered == 2);
+    CHECK(s->recent_count == 3 && s->recent_tat == 9.5);
+    CHECK(s->recent[0] == 9.5 && s->recent[1] == 9.75 && s->recent[2] == 10.0);
+    for (i = 3; i < MC_RATE_HISTORY; i++)
+        if (s->recent[i] != 0.0) rest = 0;
+    CHECK(rest);
+    CHECK(mc_rate_state_serialized_size(s) == sizeof golden_rate);
+    CHECK(mc_rate_state_serialize(s, &cfg, buf, sizeof buf) == 0);
+    CHECK(memcmp(buf, golden_rate, sizeof golden_rate) == 0);
+
+    /* Without the window: no history, so the last 36 bytes are the count and
+       recent_tat, both 0. */
+    memcpy(plain, golden_rate, sizeof plain);
+    plain[2] = 0;
+    memset(plain + 70, 0, 12);
+    cfg.reorder_window = 0.0;
+    CHECK(load(&RATE, &cfg, plain, sizeof plain, &st) == 0);
+    CHECK(s->recent_count == 0 && s->tat == 10.125 && s->reordered == 2);
+    CHECK(mc_rate_state_serialized_size(s) == sizeof plain);
+    CHECK(mc_rate_state_serialize(s, &cfg, buf, sizeof buf) == 0);
+    CHECK(memcmp(buf, plain, sizeof plain) == 0);
 }
 
 /* Exactly the announced number of bytes is written, and one byte less of room
@@ -482,6 +669,19 @@ static void test_move_size(void)
     measure(&MOVE, &lo, &hi);
     CHECK(lo == 170 && hi == MC_MOVE_STATE_SERIALIZED_SIZE);
     printf("move snapshot: %d bytes\n", (int)hi);
+}
+
+static void test_rate_size(void)
+{
+    mc_rate_state st;
+    size_t lo, hi;
+    CHECK(mc_rate_state_serialized_size(NULL) == 0);
+    mc_rate_init(&st, &g_rate);
+    st.recent_count = MC_RATE_HISTORY + 1; /* not a state that can be saved */
+    CHECK(mc_rate_state_serialized_size(&st) == 0);
+    measure(&RATE, &lo, &hi);
+    CHECK(lo == 82 && hi == 338 && hi == MC_RATE_STATE_SERIALIZED_MAX);
+    printf("rate snapshot: %d to %d bytes\n", (int)lo, (int)hi);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -572,6 +772,31 @@ static void test_handover_move(void)
     CHECK(verdicts[0] > 100 && verdicts[1] > 100 && verdicts[2] > 100);
     CHECK(st[0].stale && st[0].invalid && st[0].teleports);
     CHECK((st[0].reasons_seen & (MC_REASON_ACCEL | MC_REASON_HOVER | MC_REASON_VERTICAL)) != 0);
+}
+
+static void test_handover_rate(void)
+{
+    int w;
+    for (w = 0; w < 2; w++) {
+        const mc_rate_config *cfg = w ? &g_rate_window : &g_rate;
+        mc_rate_state st[N_RUNS];
+        session s;
+        int i, k, same = 1, verdicts[3] = {0, 0, 0};
+        for (k = 0; k < N_RUNS; k++) mc_rate_init(&st[k], cfg);
+        session_start(&s, 3);
+        for (i = 0; i < SESSION; i++) {
+            mc_result r[N_RUNS];
+            for (k = 1; k < N_RUNS; k++)
+                if (due(i, k)) hand_over(&RATE, cfg, &st[k]);
+            rate_step(&s, i, cfg, st, N_RUNS, r);
+            if (!same_result(&r[0], &r[1]) || !same_result(&r[0], &r[2])) same = 0;
+            verdicts[r[0].verdict]++;
+        }
+        CHECK(same);
+        CHECK(same_state(&RATE, cfg, &st[0], &st[1]) && same_state(&RATE, cfg, &st[0], &st[2]));
+        CHECK(verdicts[0] > 100 && verdicts[1] > 20 && verdicts[2] > 20);
+        CHECK(st[0].invalid && st[0].rejected && (w == 0) == (st[0].reordered == 0));
+    }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -698,6 +923,10 @@ static void test_non_finite(void)
             for (j = 0; j < 6; j++) offsets[n++] = 2 + 8 * j;
         if (s->c == &MOVE)
             for (j = 0; j < 14; j++) offsets[n++] = 6 + 8 * j;
+        if (s->c == &RATE) {
+            for (j = 0; j < 3; j++) offsets[n++] = 6 + 8 * j;
+            for (j = 74; j < s->size; j += 8) offsets[n++] = j;
+        }
         for (j = 0; j < n; j++)
             for (k = 0; k < 3; k++)
                 CHECK(load_patched(s->c, s->cfg, s->bytes, s->size, offsets[j], 0, 0, bad[k]) == -1);
@@ -863,6 +1092,135 @@ static void test_move_reasons(void)
     CHECK(load(&MOVE, &g_move, clean, sizeof clean, &st) == 0);
 }
 
+static void test_rate_fields(void)
+{
+    enum { WINDOW = 2, TAT = 6, DEBT = 14, LAST_TIME = 22, INITIALIZED = 30, REASONS = 34,
+           EVENTS = 38, REJECTED = 46, INVALID = 54, REORDERED = 62, COUNT = 70, RECENT_TAT = 74,
+           RECENT = 82 };
+#define F64(offset, v) LOAD_F64(RATE, &cfg, golden_rate, offset, v)
+#define U32(offset, v) LOAD_U32(RATE, &cfg, golden_rate, offset, v)
+#define U64(offset, v) LOAD_U64(RATE, &cfg, golden_rate, offset, v)
+#define PLAIN(offset, v) LOAD_F64(RATE, &off, plain, offset, v)
+    const uint64_t too_many = ((uint64_t)1 << 53) + 1;
+    mc_rate_config cfg, off;
+    uint8_t plain[82], first[sizeof golden_rate];
+    any_state st;
+    golden_rate_config(&cfg);
+    off = cfg;
+    off.reorder_window = 0.0;
+    memcpy(plain, golden_rate, sizeof plain);
+    plain[WINDOW] = 0;
+    memset(plain + COUNT, 0, 12);
+
+    CHECK(U32(WINDOW, 0) == -1 && U32(WINDOW, 2) == -1);
+    CHECK(F64(DEBT, -0.01) == -1);
+    CHECK(F64(DEBT, 4.0) == 0 && F64(DEBT, 4.01) == -1); /* 4 rejected, 1 each */
+    CHECK(U64(REJECTED, 100) == 0);
+    CHECK(U32(INITIALIZED, 0) == -1 && U32(INITIALIZED, 2) == -1);
+    CHECK(U32(REASONS, 0x3) == -1);        /* debt, but RATE never raised */
+    CHECK(U32(REASONS, 0x202) == -1 && U32(REASONS, 0x1) == -1 && U32(REASONS, 0x207) == -1);
+    CHECK(U64(INVALID, 0) == -1 && U64(REJECTED, 0) == -1);
+    CHECK(U64(EVENTS, 8) == 0 && U64(EVENTS, 7) == -1); /* 4 rejected, 3 remembered, some forgotten */
+    CHECK(U64(EVENTS, 4) == -1 && U64(EVENTS, 3) == -1); /* not even the first one accepted */
+    CHECK(U64(REORDERED, 295) == 0 && U64(REORDERED, 296) == -1); /* 296 accepted, the first in order */
+    CHECK(U64(EVENTS, too_many) == -1 && U64(INVALID, too_many) == -1 && U64(REJECTED, too_many) == -1);
+
+    /* The history has to lead to tat, and every action in it to conform. */
+    CHECK(F64(TAT, 10.126) == -1 && F64(TAT, 10.124) == -1);
+    CHECK(F64(RECENT, 9.4) == -1);         /* too early after the forgotten ones */
+    CHECK(F64(RECENT, 9.47) == 0);         /* within the tolerance */
+    CHECK(F64(RECENT + 8, 9.6) == 0 && F64(RECENT + 8, 9.59) == -1);
+    CHECK(F64(RECENT + 8, 9.875) == 0 && F64(RECENT + 8, 9.88) == -1); /* later: another tat */
+    CHECK(F64(RECENT + 16, 10.01) == -1);  /* leads to another tat */
+    CHECK(F64(RECENT_TAT, 9.4) == 0 && F64(RECENT_TAT, 9.54) == -1);
+    CHECK(F64(RECENT_TAT, -1e9) == 0 && F64(RECENT_TAT, -1.1e9) == -1);
+    CHECK(F64(RECENT_TAT, -DBL_MAX) == -1); /* "nothing forgotten", but 296 were accepted */
+    CHECK(F64(LAST_TIME, 9.99) == -1);     /* older than a remembered action */
+    CHECK(F64(LAST_TIME, 10.0) == 0 && F64(LAST_TIME, 10.09) == 0);
+    CHECK(F64(LAST_TIME, 10.1) == -1);     /* would have been accepted and remembered */
+    CHECK(U32(COUNT, 2) == -1 && U32(COUNT, 4) == -1 && U32(COUNT, 0xffffffffu) == -1);
+
+    /* Exactly as many accepted as remembered: then nothing is forgotten. */
+    memcpy(first, golden_rate, sizeof first);
+    put(first + EVENTS, 7, 8);
+    CHECK(load(&RATE, &cfg, first, sizeof first, &st) == -1);
+    CHECK(LOAD_F64(RATE, &cfg, first, RECENT_TAT, -DBL_MAX) == 0);
+
+    /* Rejected actions and the reasons for them go together. */
+    memcpy(first, golden_rate, sizeof first);
+    put_f64(first + DEBT, 0.0);
+    CHECK(LOAD_U32(RATE, &cfg, first, REASONS, 0x3) == 0);   /* 4 stale ones */
+    CHECK(LOAD_U32(RATE, &cfg, first, REASONS, 0x1) == -1);
+    CHECK(LOAD_U64(RATE, &cfg, first, REJECTED, 0) == -1);
+
+    /* Without a history: tat is bounded by last_time (10.0625). */
+    CHECK(PLAIN(TAT, 10.0938) == 0);   /* the last action came too early for it */
+    CHECK(PLAIN(TAT, 10.09375) == -1); /* it didn't, so it was accepted, and tat is later */
+    CHECK(PLAIN(TAT, 10.21875) == 0 && PLAIN(TAT, 10.2188) == -1); /* + tolerance + min_interval */
+    CHECK(PLAIN(RECENT_TAT, 9.5) == -1 && PLAIN(RECENT_TAT, -0.0) == -1); /* unused, so 0 */
+    put_f64(plain + TAT, 1e9 + 0.125);
+    CHECK(PLAIN(LAST_TIME, 1e9) == 0 && PLAIN(LAST_TIME, 1e9 + 0.0625) == -1); /* max_time */
+#undef F64
+#undef U32
+#undef U64
+#undef PLAIN
+}
+
+/* Remembered actions that came too fast. Replaying them gives the tat of the
+   snapshot, so only checking each action against the rate can tell. */
+static void test_rate_history_too_fast(void)
+{
+    mc_rate_config cfg;
+    any_state st;
+    uint8_t buf[MAX_SIZE];
+    int i;
+    golden_rate_config(&cfg);
+    CHECK(load(&RATE, &cfg, golden_rate, sizeof golden_rate, &st) == 0);
+    st.rate.recent_tat = 9.0;
+    st.rate.tat = 9.0 + 3 * 0.125;
+    for (i = 0; i < 3; i++) st.rate.recent[i] = 9.0 + 0.125 * i;
+    st.rate.last_time = 9.25;
+    CHECK(mc_rate_state_serialize(&st.rate, &cfg, buf, sizeof buf) == 0);
+    st.rate.recent[1] = 9.09375; /* the earliest that conforms */
+    CHECK(mc_rate_state_serialize(&st.rate, &cfg, buf, sizeof buf) == 0);
+    st.rate.recent[1] = 9.09;
+    CHECK(mc_rate_state_serialize(&st.rate, &cfg, buf, sizeof buf) == -1);
+    st.rate.recent[1] = 8.0; /* not in order */
+    CHECK(mc_rate_state_serialize(&st.rate, &cfg, buf, sizeof buf) == -1);
+}
+
+/* With tolerance > min_interval, bursts conform. */
+static void test_rate_large_tolerance(void)
+{
+    mc_rate_config cfg;
+    any_state st;
+    uint8_t bytes[82], buf[MAX_SIZE];
+    mc_rate_config_default(&cfg);
+    cfg.min_interval = 0.125;
+    cfg.tolerance = 0.25;
+    memset(&st, 0, sizeof st);
+    mc_rate_init(&st.rate, &cfg);
+    mc_rate_update(&st.rate, &cfg, 1.0, NULL);
+    CHECK(mc_rate_state_serialize(&st.rate, &cfg, bytes, sizeof bytes) == 0);
+    /* 1.0 didn't come too early for this tat, so it was accepted, and that
+       makes tat at least 1.125. */
+    CHECK(LOAD_F64(RATE, &cfg, bytes, 6, 1.125) == 0);
+    CHECK(LOAD_F64(RATE, &cfg, bytes, 6, 1.124) == -1);
+
+    /* The history has to be in order, also when an unordered one conforms. */
+    cfg.reorder_window = 0.5;
+    mc_rate_init(&st.rate, &cfg);
+    mc_rate_update(&st.rate, &cfg, 1.0, NULL);
+    mc_rate_update(&st.rate, &cfg, 1.03125, NULL);
+    mc_rate_update(&st.rate, &cfg, 1.03125, NULL); /* the same time twice is fine */
+    CHECK(st.rate.recent_count == 3 && st.rate.rejected == 0);
+    CHECK(mc_rate_state_serialize(&st.rate, &cfg, buf, sizeof buf) == 0);
+    st.rate.recent[0] = 1.03125;
+    st.rate.recent[1] = 1.0;
+    st.rate.tat += 0.03125;
+    CHECK(mc_rate_state_serialize(&st.rate, &cfg, buf, sizeof buf) == -1);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Config                                                                 */
 /* ---------------------------------------------------------------------- */
@@ -915,6 +1273,74 @@ static void test_other_move_config(void)
     CHECK(load(&MOVE, &cfg, golden_move, sizeof golden_move, &st) == -1);
 }
 
+static void test_other_rate_config(void)
+{
+    mc_rate_config cfg;
+    any_state st;
+    golden_rate_config(&cfg);
+    cfg.min_interval = 0.1; /* the history leads to another tat */
+    CHECK(load(&RATE, &cfg, golden_rate, sizeof golden_rate, &st) == -1);
+    golden_rate_config(&cfg);
+    cfg.budget = 0.5; /* debt is 1.5 */
+    CHECK(load(&RATE, &cfg, golden_rate, sizeof golden_rate, &st) == -1);
+    golden_rate_config(&cfg);
+    cfg.reorder_window = -1.0;
+    CHECK(load(&RATE, &cfg, golden_rate, sizeof golden_rate, &st) == -1);
+}
+
+/* The reorder window has to be on or off on both sides. Its size may differ:
+   the history doesn't depend on it, and what the loaded state accepts still
+   conforms. */
+static void test_other_reorder_window(void)
+{
+    const mc_rate_config *cfgs[2];
+    mc_rate_config wide = g_rate_window;
+    any_state st;
+    int i, loaded = 0;
+    cfgs[0] = &g_rate;
+    cfgs[1] = &g_rate_window;
+    wide.reorder_window = 5.0;
+    for (i = 0; i < g_n_samples; i++) {
+        const sample *s = &g_samples[i];
+        if (s->c != &RATE) continue;
+        CHECK(load(&RATE, cfgs[s->cfg == &g_rate], s->bytes, s->size, &st) == -1);
+        if (s->cfg == &g_rate) continue;
+        CHECK(load(&RATE, &wide, s->bytes, s->size, &st) == 0);
+        CHECK(rate_sane(&st, &wide));
+        loaded++;
+    }
+    CHECK(loaded == 4);
+}
+
+/* Right after the window was switched, the history is still there although
+   the window is off, or not there yet although it is on. Such a state can be
+   saved and loaded like any other. */
+static void test_reorder_window_just_switched(void)
+{
+    any_state st;
+    mc_result r;
+    memset(&st, 0, sizeof st);
+    mc_rate_init(&st.rate, &g_rate_window);
+    mc_rate_update(&st.rate, &g_rate_window, 1.0, &r);
+    mc_rate_update(&st.rate, &g_rate_window, 1.2, &r);
+    mc_rate_update(&st.rate, &g_rate, 1.25, &r); /* off; too early, so the history stays */
+    CHECK(r.reasons == MC_REASON_RATE && st.rate.recent_count == 2);
+    hand_over(&RATE, &g_rate, &st.rate);
+    CHECK(st.rate.recent_count == 2);
+    mc_rate_update(&st.rate, &g_rate, 1.4, &r); /* accepted: the history goes */
+    CHECK(r.reasons == 0 && st.rate.recent_count == 0 && st.rate.recent_tat != 0.0);
+    hand_over(&RATE, &g_rate, &st.rate);
+    CHECK(st.rate.recent_tat == 0.0);           /* an old value that nothing reads */
+    hand_over(&RATE, &g_rate_window, &st.rate); /* on again */
+    mc_rate_update(&st.rate, &g_rate_window, 1.3, &r);
+    CHECK(r.reasons == MC_REASON_STALE);        /* nothing to check it against */
+    mc_rate_update(&st.rate, &g_rate_window, 1.6, &r);
+    CHECK(r.reasons == 0 && st.rate.recent_count == 1);
+    hand_over(&RATE, &g_rate_window, &st.rate);
+    mc_rate_update(&st.rate, &g_rate_window, 1.8, &r);
+    CHECK(r.reasons == 0 && st.rate.recent_count == 2);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Arguments                                                              */
 /* ---------------------------------------------------------------------- */
@@ -960,18 +1386,42 @@ static void test_bad_move_arguments(void)
     check_not_saved(&MOVE, &g_move, &st);
 }
 
+static void test_bad_rate_arguments(void)
+{
+    mc_rate_config cfg;
+    uint8_t buf[MAX_SIZE];
+    any_state st;
+    golden_rate_config(&cfg);
+    memset(&st, 0xa5, sizeof st);
+    check_not_saved(&RATE, &cfg, &st);
+    CHECK(load(&RATE, &cfg, golden_rate, sizeof golden_rate, &st) == 0);
+    CHECK(mc_rate_state_serialize(NULL, &cfg, buf, sizeof buf) == -1);
+    CHECK(mc_rate_state_serialize(&st.rate, &cfg, NULL, sizeof buf) == -1);
+    CHECK(mc_rate_state_deserialize(NULL, &cfg, golden_rate, sizeof golden_rate) == -1);
+    CHECK(mc_rate_state_deserialize(&st.rate, &cfg, NULL, sizeof golden_rate) == -1);
+    st.rate.recent_count = MC_RATE_HISTORY + 1; /* past the end of recent[] */
+    check_not_saved(&RATE, &cfg, &st);
+    mc_rate_init(&st.rate, &cfg);
+    st.rate.tat = 1.0; /* of an action that never happened */
+    check_not_saved(&RATE, &cfg, &st);
+}
+
 int main(void)
 {
     configs_init();
     collect_clock_samples();
     collect_move_samples();
+    collect_rate_samples();
     RUN(test_golden_clock);
     RUN(test_golden_move);
+    RUN(test_golden_rate);
     RUN(test_buffer_size);
     RUN(test_clock_size);
     RUN(test_move_size);
+    RUN(test_rate_size);
     RUN(test_handover_clock);
     RUN(test_handover_move);
+    RUN(test_handover_rate);
     RUN(test_truncated);
     RUN(test_tag_and_version);
     RUN(test_other_checker);
@@ -980,10 +1430,17 @@ int main(void)
     RUN(test_clock_fields);
     RUN(test_move_fields);
     RUN(test_move_reasons);
+    RUN(test_rate_fields);
+    RUN(test_rate_history_too_fast);
+    RUN(test_rate_large_tolerance);
     RUN(test_no_config);
     RUN(test_other_clock_config);
     RUN(test_other_move_config);
+    RUN(test_other_rate_config);
+    RUN(test_other_reorder_window);
+    RUN(test_reorder_window_just_switched);
     RUN(test_bad_clock_arguments);
     RUN(test_bad_move_arguments);
+    RUN(test_bad_rate_arguments);
     TEST_MAIN_END();
 }

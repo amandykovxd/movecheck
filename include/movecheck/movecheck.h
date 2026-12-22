@@ -375,11 +375,12 @@ double mc_rate_score(const mc_rate_state *st, const mc_rate_config *cfg);
  * *_config_validate(), or the snapshot
  *   - has the wrong size, type tag or version;
  *   - contains NaN, an infinity or a value outside its range;
- *   - contradicts itself, e.g. a debt without the reason that raised it, or
- *     more time credit than the client time claimed in the current rate window
- *     leaves;
+ *   - contradicts itself, e.g. a debt without the reason that raised it, more
+ *     time credit than the client time claimed in the current rate window
+ *     leaves, or remembered actions that don't conform or don't lead to tat;
  *   - doesn't fit cfg: the values have to be possible with its limits, and
- *     up_axis has to be the same as when the state was saved. Other changes to
+ *     up_axis and whether the reorder window is on have to be the same as when
+ *     the state was saved. The size of the window may differ. Other changes to
  *     the config are not noticed, so use the same one on both sides.
  *
  * What loading can't notice is a wrong value that is possible too. The state
@@ -390,8 +391,10 @@ double mc_rate_score(const mc_rate_state *st, const mc_rate_config *cfg);
  *          a free teleport. Another ground_height, rise_excess or air_time
  *          leaves the rest of one jump unchecked, and another movement state
  *          gives the player its limits for up to state_grace
- * With budget_recovery 0, mc_move never lowers penalty_debt. Loading doesn't
- * notice a lower one in that case either.
+ *   rate   debt can be lower, down to 0; tat and the remembered times can be
+ *          earlier, as if the player had last fired a while ago
+ * With budget_recovery 0, mc_move never lowers penalty_debt and mc_rate never
+ * lowers debt. Loading doesn't notice a lower one in that case either.
  *
  * A snapshot is NOT authenticated. Anyone who can change one can clear a
  * player's record. If it passes through anything you don't trust (the client
@@ -405,12 +408,12 @@ double mc_rate_score(const mc_rate_state *st, const mc_rate_config *cfg);
  * catches up, and if that takes longer than the player's time credit lasts,
  * mc_clock then flags an honest player. If it is ahead, the difference counts
  * as time that has passed. If the client's clock starts over, call
- * mc_clock_resync, and initialize mc_move instead of loading it.
+ * mc_clock_resync, and initialize mc_move and mc_rate instead of loading them.
  *
  * Layout, version 1. No padding; integers are little-endian, f64 is the
  * IEEE-754 bit pattern of a double as a little-endian u64.
  *
- *   all    u8 tag ('C' clock, 'M' move), u8 version (1)
+ *   all    u8 tag ('C' clock, 'M' move, 'R' rate), u8 version (1)
  *   clock  f64 last_server, last_client, credit, win_server, win_client, rate;
  *          u32 has_rate, initialized, reasons_seen;
  *          u64 packets, invalid, stale, resyncs
@@ -420,24 +423,37 @@ double mc_rate_score(const mc_rate_state *st, const mc_rate_config *cfg);
  *              rise_excess, state_change_time;
  *          u32 cur_state, prev_state, has_vel, initialized, reasons_seen;
  *          u64 samples, invalid, stale, teleports
+ *   rate   u32 1 if the config's reorder_window is > 0, else 0;
+ *          f64 tat, debt, last_time;
+ *          u32 initialized, reasons_seen;
+ *          u64 events, rejected, invalid, reordered;
+ *          u32 recent_count;
+ *          f64 recent_tat (0 if recent_count is 0), recent[recent_count]
  */
 
-/* Sizes in bytes. */
+/* Sizes in bytes. An mc_rate snapshot has 8 per remembered action, so it is
+   only 82 bytes long without the reorder window. */
 #define MC_CLOCK_STATE_SERIALIZED_SIZE 94
 #define MC_MOVE_STATE_SERIALIZED_SIZE 170
+#define MC_RATE_STATE_SERIALIZED_MAX (82 + 8 * MC_RATE_HISTORY)
 
 /* Bytes serialize needs for st; 0 if st is NULL or can't be serialized. */
 size_t mc_clock_state_serialized_size(const mc_clock_state *st);
 size_t mc_move_state_serialized_size(const mc_move_state *st);
+size_t mc_rate_state_serialized_size(const mc_rate_state *st);
 
 int mc_clock_state_serialize(const mc_clock_state *st, const mc_clock_config *cfg,
                              uint8_t *buf, size_t size);
 int mc_move_state_serialize(const mc_move_state *st, const mc_move_config *cfg,
                             uint8_t *buf, size_t size);
+int mc_rate_state_serialize(const mc_rate_state *st, const mc_rate_config *cfg,
+                            uint8_t *buf, size_t size);
 
 int mc_clock_state_deserialize(mc_clock_state *st, const mc_clock_config *cfg,
                                const uint8_t *buf, size_t size);
 int mc_move_state_deserialize(mc_move_state *st, const mc_move_config *cfg,
+                              const uint8_t *buf, size_t size);
+int mc_rate_state_deserialize(mc_rate_state *st, const mc_rate_config *cfg,
                               const uint8_t *buf, size_t size);
 
 #ifdef __cplusplus
