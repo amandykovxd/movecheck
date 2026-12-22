@@ -43,6 +43,14 @@ the API).
   results either way. New `reordered` counter in `mc_rate_state`. In
   `mcsim`, a 1 s window cuts honest shots rejected on the poor profile from
   10.8% to 1.0% without slowing detection (#10).
+- `mc_clock_state_serialize`, `mc_move_state_serialize`,
+  `mc_rate_state_serialize` and the matching `_deserialize` and
+  `_serialized_size`: save a checker's state in a fixed, versioned byte
+  layout (94, 170, and 82 to 338 bytes) and load it again, for example on
+  another server. Loading rejects anything a checker with the given config
+  can't be in and then leaves the output untouched. Snapshots are not
+  authenticated: add a MAC if they pass through anything you don't trust.
+  New `fuzz_deserialize` libFuzzer target (#14).
 
 ### Changed
 

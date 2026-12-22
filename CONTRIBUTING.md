@@ -26,10 +26,12 @@ does not ship libFuzzer):
 CC=clang cmake -S . -B build-fuzz -DMOVECHECK_BUILD_FUZZ=ON -DMOVECHECK_BUILD_TESTS=OFF
 cmake --build build-fuzz
 ./build-fuzz/fuzz/fuzz_update -max_total_time=300 corpus/
+./build-fuzz/fuzz/fuzz_deserialize -max_total_time=300 corpus-deserialize/
 ```
 
-Without libFuzzer, `fuzz_smoke [iterations] [seed]` runs the same target with
+Without libFuzzer, `fuzz_smoke [iterations] [seed]` runs `fuzz_update` with
 random inputs, and `fuzz_smoke crash-file...` replays files.
+`fuzz_deserialize_smoke` does the same for `fuzz_deserialize`.
 
 ## Rules for changes to the library (`src/`, `include/`)
 
@@ -37,6 +39,10 @@ random inputs, and `fuzz_smoke crash-file...` replays files.
 - Every update function must stay total: any input (NaN, inf, huge values,
   reordering) must neither crash nor produce a non-finite score. Add new
   state fields to the fuzz target's invariant checks.
+- A new state field also belongs in the checker's snapshot: in `*_layout()`,
+  `*_state_valid()` and the layout comment in `movecheck.h`. That changes the
+  layout, so raise its version byte and update the golden bytes in
+  `tests/test_snapshot.c`.
 - Only `+ - * /`, comparisons and `sqrt` in floating-point code, so results
   stay bit-reproducible. If you change behaviour on purpose, update
   `EXPECTED_HASH` in `tests/test_determinism.c` and explain why in the PR.
