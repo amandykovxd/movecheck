@@ -32,3 +32,13 @@ movecheck_add_test(test_determinism test_determinism.c)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_determinism PRIVATE -ffp-contract=off)
 endif()
+
+# A C-only toolchain can still build and test the C library.
+include(CheckLanguage)
+check_language(CXX)
+if(CMAKE_CXX_COMPILER)
+    enable_language(CXX)
+    movecheck_add_test(test_cpp test_cpp.cpp)
+    set_target_properties(test_cpp PROPERTIES
+        CXX_STANDARD 11 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+endif()

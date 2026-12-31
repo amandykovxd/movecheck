@@ -80,7 +80,7 @@ if(MOVECHECK_INSTALL)
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
     install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-        FILES_MATCHING PATTERN "*.h")
+        FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
 
     configure_package_config_file(cmake/movecheckConfig.cmake.in
         "${CMAKE_CURRENT_BINARY_DIR}/movecheckConfig.cmake"

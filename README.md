@@ -531,7 +531,25 @@ Options: `MOVECHECK_BUILD_TESTS`, `MOVECHECK_WERROR`,
 `MOVECHECK_SANITIZE` (ASan+UBSan), `MOVECHECK_BUILD_FUZZ` (clang/libFuzzer),
 `MOVECHECK_BUILD_TOOLS` (the `mcsim` simulator).
 `add_subdirectory(movecheck)` works and builds tests only when top-level.
-There are no install rules yet ([#5](https://github.com/amandykovxd/movecheck/issues/5)).
+
+### C++11
+
+Include `<movecheck/movecheck.hpp>` and link the same C library. Each
+`movecheck::ClockCheck`, `MoveCheck` or `RateCheck` owns its config and
+its state. Construction checks the config and throws `std::invalid_argument`
+if it is invalid. `update` returns an `mc_result`; `reset()` clears the
+state while keeping the original config.
+
+```cpp
+auto check = movecheck::RateCheck::forRpm(120.0, 0.02); // actions/minute, tolerance in seconds
+auto result = check.update(10.0);                       // event time in seconds
+bool reject = movecheck::RateCheck::shouldReject(result);
+```
+
+To customize a checker, start with its `defaultConfig()`, adjust the C config
+and pass it to the constructor. Set any `mc_move_config::hooks` callbacks
+and `hooks.user` **before** constructing a `MoveCheck`. The pointer is copied,
+not its target: its target must outlive the checker and any copies of it.
 
 ## Limitations
 
@@ -564,8 +582,6 @@ evaluation simulator.
 
 Not done yet (contributions welcome; *good first issue* ones are small):
 
-- [#4](https://github.com/amandykovxd/movecheck/issues/4) C++11 wrapper header
-- [#5](https://github.com/amandykovxd/movecheck/issues/5) CMake install, `find_package`, pkg-config
 - [#6](https://github.com/amandykovxd/movecheck/issues/6) examples (quickstart, minimal UDP server)
 - [#8](https://github.com/amandykovxd/movecheck/issues/8) design document with full derivations
 - [#9](https://github.com/amandykovxd/movecheck/issues/9) Godot / Unreal integration snippets

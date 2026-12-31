@@ -9,6 +9,8 @@ the API).
 
 ### Added
 
+- Optional C++11 value types for the clock, movement and cadence checkers in
+  `<movecheck/movecheck.hpp>` (#4).
 - Installable CMake (`movecheck::movecheck`) and pkg-config packages for downstream consumers.
 - `mc_clock`: speedhack / clock-drift detection with a bounded time-credit
   bucket, reason codes, continuous score and an informational clock-rate
