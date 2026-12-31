@@ -512,6 +512,33 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+### Optional single-header build
+
+To generate a standalone C99 header from the current source (no library build
+or Python required), run:
+
+```sh
+cmake -DOUTPUT=build/movecheck_single.h -P cmake/Amalgamate.cmake
+```
+
+Copy `build/movecheck_single.h` into your project. In exactly one C translation
+unit define the implementation macro before including it:
+
+```c
+#define MOVECHECK_IMPLEMENTATION
+#include "movecheck_single.h"
+```
+
+In the other source files, use only `#include "movecheck_single.h"`. Do not
+also compile `src/*.c` or link a separate movecheck library. Use the same
+floating-point flags as the regular build (`-ffp-contract=off` with GCC and
+Clang, no fast-math); link `-lm` on Unix systems that need it. C++ callers can
+include the declarations and link the C99 implementation translation unit.
+The generated header contains the MIT licence and is regenerated and
+compiled in the normal CTest build so it stays in sync with the sources.
+
+### Installed CMake and pkg-config packages
+
 To install the headers and library after building, run
 `cmake --install build --prefix /your/prefix` (add `--config Release` for
 multi-config generators). Set `CMAKE_PREFIX_PATH` to that prefix in a consumer:
@@ -569,7 +596,7 @@ Not done yet (contributions welcome; *good first issue* ones are small):
 - [#6](https://github.com/amandykovxd/movecheck/issues/6) examples (quickstart, minimal UDP server)
 - [#8](https://github.com/amandykovxd/movecheck/issues/8) design document with full derivations
 - [#9](https://github.com/amandykovxd/movecheck/issues/9) Godot / Unreal integration snippets
-- [#12](https://github.com/amandykovxd/movecheck/issues/12), [#13](https://github.com/amandykovxd/movecheck/issues/13): fuzz corpus, single-header build
+- [#12](https://github.com/amandykovxd/movecheck/issues/12): fuzz corpus
 
 ## Further reading
 

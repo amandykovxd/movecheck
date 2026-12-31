@@ -10,6 +10,8 @@ the API).
 ### Added
 
 - Installable CMake (`movecheck::movecheck`) and pkg-config packages for downstream consumers.
+- Optional CMake-generated `movecheck_single.h` for one-file C99 integration,
+  with an embedded MIT licence and a standalone two-translation-unit CTest (#13).
 - `mc_clock`: speedhack / clock-drift detection with a bounded time-credit
   bucket, reason codes, continuous score and an informational clock-rate
   estimate.
